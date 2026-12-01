@@ -138,8 +138,17 @@ def _patch_causal_lm_forward(causal_lm: nn.Module, wt_config: WayTorchConfig) ->
         return_dict=None,
         **kwargs,
     ):
-        # Only take the fused CE path when labels are provided and MTP layers are disabled (standard SFT)
-        if labels is None or getattr(self, "num_nextn_predict_layers", 0) > 0:
+        num_mtp = getattr(self, "num_nextn_predict_layers", 0) or 0
+        mtp_scale = getattr(self, "mtp_loss_scaling_factor", None)
+        if mtp_scale is None and hasattr(self, "config"):
+            mtp_scale = getattr(self.config, "mtp_loss_scaling_factor", 0.0)
+        mtp_scale = float(mtp_scale or 0.0)
+
+        # Take the fused CE path whenever labels are provided and either MTP is disabled
+        # or its loss scaling factor is 0 (e.g. published Ling-3.0-tiny-base config).
+        # self.model(...) still executes the MTP decoder layer(s), while skipping the
+        # unused MTP lm_head logits whose loss contribution is scaled by 0.
+        if labels is None or (num_mtp > 0 and mtp_scale != 0.0):
             return orig_forward(
                 input_ids=input_ids,
                 attention_mask=attention_mask,
@@ -200,7 +209,10 @@ def _patch_causal_lm_forward(causal_lm: nn.Module, wt_config: WayTorchConfig) ->
         )
 
         if not return_dict:
-            return (loss, None) + outputs[1:]
+            output = (None,) + outputs[1:]
+            if output_router_logits:
+                output = (None,) + output
+            return (loss,) + output
 
         # Return the exact ModelOutput class from the model's module if available
         out_cls = getattr(type(outputs), "__module__", None)

@@ -254,6 +254,8 @@ class WayTorchMultiLatentAttention(nn.Module):
         cache_position: Optional[torch.LongTensor] = None,
         **kwargs,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], object]:
+        if past_key_values is None:
+            past_key_values = kwargs.get("past_key_value")
         batch_size, seq_length, _ = hidden_states.shape
         T = batch_size * seq_length
 
