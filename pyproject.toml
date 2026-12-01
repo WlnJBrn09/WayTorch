@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "waytorch-ling"
+version = "0.1.0"
+description = "Drop-in Hopper/Triton BF16 LoRA acceleration package for inclusionAI/Ling-3.0-tiny (BailingMoeV3ForCausalLM)"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+authors = [
+    {name = "Waylon Brown"},
+]
+keywords = ["pytorch", "triton", "hopper", "h100", "lora", "moe", "ling-3.0-tiny", "fine-tuning"]
+dependencies = [
+    "torch>=2.7.0",
+    "triton>=3.2.0",
+    "einops>=0.7.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/WlnJBrn09/WayTorch"
+Repository = "https://github.com/WlnJBrn09/WayTorch"
+
+[project.optional-dependencies]
+h100 = [
+    "fla-core>=0.2.0",
+    "transformers>=4.45.0",
+    "peft>=0.13.0",
+    "safetensors>=0.4.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["waytorch_ling*"]
