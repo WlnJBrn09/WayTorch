@@ -8,6 +8,7 @@ import torch
 import torch.nn as nn
 
 from ..context import WayTorchConfig
+from ..debug import debug_mark
 from ..kernels.lora_linear import ExtractedLinearLoRA, cast_lora, extract_linear_and_lora
 from ..kernels.moe_grouped_lora import grouped_moe_lora_forward
 from ..kernels.router import WayTorchBailingGate
@@ -190,6 +191,7 @@ class WayTorchSparseMoeBlock(nn.Module):
         self,
         hidden_states: torch.Tensor,
         residual: Optional[torch.Tensor] = None,
+        debug_label: str = "MoE",
     ) -> Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         bsz, seq_len, h = hidden_states.shape
         x_2d = hidden_states.reshape(-1, h)
@@ -215,6 +217,9 @@ class WayTorchSparseMoeBlock(nn.Module):
             topk_idx, topk_weight, router_logits = self.gate(hidden_states)
             shared_out = self.shared_experts(x_2d) if self.shared_experts is not None else None
 
+        shared_out = debug_mark(shared_out, f"{debug_label} shared expert output")
+        topk_weight = debug_mark(topk_weight, f"{debug_label} router top-k weights")
+
         y_2d = grouped_moe_lora_forward(
             x=x_2d,
             topk_idx=topk_idx,
@@ -239,6 +244,7 @@ class WayTorchSparseMoeBlock(nn.Module):
             use_triton_skinny=self.wt_config.use_triton_skinny_grouped_mm,
             recompute_down_for_router_grad=self.wt_config.recompute_moe_down_for_router_grad,
             residual=res_2d,
+            debug_label=debug_label,
         )
 
         y = y_2d.view(bsz, seq_len, h)

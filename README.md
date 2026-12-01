@@ -142,6 +142,7 @@ WayTorch/
 │   ├── packing.py                 # Zero-padding boundary-isolated SFT sequence packer & FFD bin packer
 │   ├── patcher.py                 # Pass-independent idempotent model patcher, PEFT exporter, fused AdamW
 │   ├── distributed.py             # WayTorchLoRADDP (exact global-token-weighted async NVLink DDP)
+│   ├── debug.py                   # Opt-in GPU hang locator (WAYTORCH_DEBUG_SYNC=1)
 │   ├── kernels/
 │   │   ├── moe_grouped_lora.py    # Hopper CUTLASS grouped MoE + coarsened permute/unpermute + fused residual
 │   │   ├── triton_grouped_lora.py # Autotuned Hopper Tensor-Core MoE LoRA epilogues & skinny-rank GEMM
@@ -187,6 +188,35 @@ WayTorch/
   python benchmarks/bench_ling_lora.py --synthetic --check-zero-sync --autotune
   python benchmarks/bench_ling_lora.py --synthetic --tokens 24576 --profile --extra-layers 4
   ```
+
+---
+
+## Debugging a GPU Hang
+
+Kernels launch asynchronously, so if one never finishes, Python blocks at a *later* sync
+point (often a Triton autotune benchmark), and the newest Triton cache entry points at an
+innocent kernel. To find the real one, rerun the failing step with GPU sync checkpoints:
+
+```bash
+WAYTORCH_DEBUG_SYNC=1 WAYTORCH_DEBUG_SYNC_TIMEOUT=120 python your_train_script.py
+```
+
+WayTorch then synchronizes at labelled checkpoints in the forward and backward of every
+decoder layer, attention call (MLA/FlashAttention, KDA/`chunk_kda`/gated norm), MoE stage
+(grouped GEMMs, LoRA, SwiGLU, router, shared expert) and the fused CE. If a checkpoint waits
+longer than the timeout, a watchdog thread prints:
+
+```text
+[waytorch-debug] GPU STALL: GPU work queued before checkpoint '<stuck>' has not finished after 120.0s.
+[waytorch-debug] Last checkpoint that completed: '<last ok>'.
+```
+
+followed by the Python stack of every thread. The stack is read inside the process, so it
+works where `py-spy` cannot attach. The hung kernel was launched between the two named
+checkpoints. If the checkpoint finishes late, it is reported as slow rather than hung.
+Set `WAYTORCH_DEBUG_SYNC_VERBOSE=1` to also print the sync time of every checkpoint, or call
+`waytorch_ling.enable_sync_debug(timeout_s=..., verbose=...)` from Python. Checkpoints make
+training much slower, so leave them off for normal runs; when off they cost one boolean check.
 
 ---
 

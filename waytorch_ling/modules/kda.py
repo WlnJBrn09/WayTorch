@@ -20,6 +20,7 @@ import torch
 import torch.nn as nn
 
 from ..context import WayTorchConfig, get_packed_state
+from ..debug import debug_mark
 from ..kernels.conv1d import fused_varlen_qkv_split_short_conv1d_silu
 from ..kernels.kda_prep import fused_kda_unpack_fgb
 from ..kernels.lora_linear import FastLoRALinear, FusedMultiLoRALinear
@@ -148,7 +149,8 @@ class WayTorchKimiDeltaAttention(nn.Module):
             max_seqlen = packed.max_seqlen
 
         # 1) Single fused Hopper GEMM + packed LoRA for all 6 input projections
-        fused = self.in_proj(hidden_states)  # [B, T, 10256]
+        dbg = f"layer {self.layer_idx} KDA"
+        fused = debug_mark(self.in_proj(hidden_states), f"{dbg} fused input projection output")  # [B, T, 10256]
 
         pk = self.projection_k_size
         ps = self.projection_size
@@ -231,6 +233,8 @@ class WayTorchKimiDeltaAttention(nn.Module):
                 x=v_in, cache=conv_state_v, output_final_state=use_cache, cu_seqlens=cu_seqlens
             )
 
+        q = debug_mark(q, f"{dbg} short-conv q output (backward: after chunk_kda bwd)")
+
         # 3) KDA chunkwise Triton kernel (fla-core) with already-contiguous inputs
         q = q.view(batch_size, q_len, self.num_k_heads, self.head_k_dim)
         k = k.view(batch_size, q_len, self.num_k_heads, self.head_k_dim)
@@ -279,9 +283,12 @@ class WayTorchKimiDeltaAttention(nn.Module):
             past_key_value.layers[self.layer_idx].keys = recurrent_state
             past_key_value.layers[self.layer_idx].values = (conv_state_q, conv_state_k, conv_state_v)
 
+        o = debug_mark(o, f"{dbg} chunk_kda output (backward: before chunk_kda bwd)")
+
         # 4) FusedRMSNormGated + FastLoRALinear output projection (g_gate_raw is already contiguous!)
         g_gate = g_gate_raw.view(batch_size, q_len, self.num_heads, self.head_dim)
         o = self.o_norm(o, g_gate)
+        o = debug_mark(o, f"{dbg} gated RMSNorm output (backward: before o_norm bwd)")
         o = o.reshape(batch_size, q_len, self.projection_size)
         o = self.o_proj(o)
         return o, None, past_key_value
