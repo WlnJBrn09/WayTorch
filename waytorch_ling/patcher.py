@@ -23,6 +23,7 @@ import torch
 import torch.nn as nn
 
 from .context import WayTorchConfig
+from .debug import debug_checkpoint, debug_mark
 from .kernels.fused_ce import fused_causal_lm_cross_entropy
 from .kernels.lora_linear import FastLoRALinear, cast_lora, extract_linear_and_lora
 from .kernels.rmsnorm import WayTorchRMSNorm
@@ -187,7 +188,7 @@ def _patch_causal_lm_forward(causal_lm: nn.Module, wt_config: WayTorchConfig) ->
             **kwargs,
         )
 
-        hidden_states = outputs[0]
+        hidden_states = debug_mark(outputs[0], "final hidden states (fused CE input)")
         ext = extract_linear_and_lora(self.lm_head)
         num_items_in_batch = kwargs.get("num_items_in_batch", None)
         reduction = kwargs.get("waytorch_ce_reduction", "mean")
@@ -207,6 +208,7 @@ def _patch_causal_lm_forward(causal_lm: nn.Module, wt_config: WayTorchConfig) ->
             num_items_in_batch=num_items_in_batch,
             use_cce_if_available=wt_config.use_cce_if_available,
         )
+        debug_checkpoint("forward: fused lm_head + cross-entropy (also computes its gradients)")
 
         if not return_dict:
             output = (None,) + outputs[1:]

@@ -22,6 +22,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from ..context import WayTorchConfig, get_packed_state
+from ..debug import debug_mark
 from ..kernels.lora_linear import FastLoRALinear, FusedMultiLoRALinear
 from ..kernels.rmsnorm import WayTorchRMSNorm
 from ..kernels.rope import fused_mla_rope_assemble
@@ -267,7 +268,7 @@ class WayTorchMultiLatentAttention(nn.Module):
             max_seqlen = packed.max_seqlen
 
         # 1) Single fused input projection: [q_a (or q), kv_a_with_mqa, g]
-        fused_in = self.in_proj(hidden_states)
+        fused_in = debug_mark(self.in_proj(hidden_states), f"layer {self.layer_idx} MLA fused input projection output")
         parts = fused_in.split(self._in_split_sizes, dim=-1)
         q_part = parts[0]
         compressed_kv = parts[1]
@@ -311,9 +312,12 @@ class WayTorchMultiLatentAttention(nn.Module):
             value_states = vs_c.transpose(1, 2)
 
         # 3) Hopper FA3 / FA2 / SDPA causal attention
+        dbg = f"layer {self.layer_idx} MLA"
+        query_states = debug_mark(query_states, f"{dbg} attention q input (backward: after attention kernel bwd)")
         attn_output = self._run_attention(
             query_states, key_states, value_states, attention_mask, cu_seqlens, max_seqlen
         )
+        attn_output = debug_mark(attn_output, f"{dbg} attention kernel output (backward: before attention kernel bwd)")
 
         # 4) Head-wise or element-wise sigmoid gate (exact FP32 sigmoid -> BF16 cast)
         if gate_raw is not None:

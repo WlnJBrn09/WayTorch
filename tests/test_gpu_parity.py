@@ -16,6 +16,8 @@ Verifies:
 from __future__ import annotations
 
 import copy
+import io
+import threading
 import unittest
 
 import torch
@@ -30,6 +32,7 @@ from waytorch_ling import (
     packed_sequence_context,
     patch_ling_model,
 )
+from waytorch_ling import debug as wt_debug
 from waytorch_ling.kernels.conv1d import (
     _reference_varlen_short_conv1d_silu,
     fused_varlen_qkv_split_short_conv1d_silu,
@@ -793,6 +796,66 @@ class TestWayTorchGPUParity(unittest.TestCase):
         torch.testing.assert_close(out_dw, ref_dw, atol=ATOL, rtol=RTOL)
         for empty_e in (1, 3, 6, 7):
             self.assertEqual(out_dw[empty_e].abs().max().item(), 0.0)
+
+
+class TestSyncDebug(unittest.TestCase):
+    """Hang locator used to localize GPU stalls such as issue #5."""
+
+    def tearDown(self):
+        wt_debug.disable_sync_debug()
+        wt_debug._device_available = torch.cuda.is_available
+        wt_debug._synchronize = torch.cuda.synchronize
+
+    def test_watchdog_reports_stalled_checkpoint(self):
+        release = threading.Event()
+        wt_debug._device_available = lambda: True
+        wt_debug._synchronize = release.wait
+        buf = io.StringIO()
+        wt_debug.enable_sync_debug(timeout_s=0.2, stream=buf)
+
+        release.set()
+        wt_debug.debug_checkpoint("fast stage")
+        release.clear()
+        threading.Timer(0.8, release.set).start()
+        wt_debug.debug_checkpoint("stalled stage")
+
+        out = buf.getvalue()
+        self.assertEqual(out.count("GPU STALL"), 1)
+        self.assertIn("checkpoint 'stalled stage'", out)
+        self.assertIn("Last checkpoint that completed: 'fast stage'", out)
+        self.assertIn("test_watchdog_reports_stalled_checkpoint", out)  # Python stack of the blocked thread
+        self.assertIn("slow, not hung", out)
+        self.assertEqual(wt_debug.last_completed_checkpoint(), "stalled stage")
+
+    def test_enabled_checkpoints_preserve_moe_outputs_and_grads(self):
+        root = nn.ModuleList([_MockBailingSparseMoeBlock(hidden_size=64, moe_intermediate=32, num_experts=16, top_k=4, r=8)])
+        patch_ling_model(root, WayTorchConfig())
+        moe = root[0].train()
+        x = torch.randn(1, 48, 64, device=DEVICE, dtype=DTYPE)
+        dy = torch.randn(1, 48, 64, device=DEVICE, dtype=DTYPE)
+
+        def run():
+            moe.zero_grad(set_to_none=True)
+            x_in = x.clone().requires_grad_(True)
+            y = moe(x_in)[0]
+            (y * dy).sum().backward()
+            return y.detach(), x_in.grad, [p.grad.clone() for p in moe.parameters() if p.grad is not None]
+
+        y_ref, dx_ref, g_ref = run()
+        buf = io.StringIO()
+        wt_debug.enable_sync_debug(timeout_s=60, verbose=True, stream=buf)
+        y_dbg, dx_dbg, g_dbg = run()
+        wt_debug.disable_sync_debug()
+
+        torch.testing.assert_close(y_dbg, y_ref, atol=0, rtol=0)
+        torch.testing.assert_close(dx_dbg, dx_ref, atol=0, rtol=0)
+        self.assertEqual(len(g_dbg), len(g_ref))
+        for a, b in zip(g_dbg, g_ref):
+            torch.testing.assert_close(a, b, atol=0, rtol=0)
+        if torch.cuda.is_available():
+            out = buf.getvalue()
+            self.assertIn("forward: MoE weighted unpermute", out)
+            self.assertIn("backward: MoE permute gather bwd (end)", out)
 
 
 if __name__ == "__main__":

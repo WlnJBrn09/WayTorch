@@ -26,6 +26,8 @@ from .triton_grouped_lora import (
     triton_moe_skinny_n_grouped_mm,
 )
 
+from ..debug import debug_checkpoint
+
 try:
     import triton
     import triton.language as tl
@@ -649,6 +651,7 @@ class _WayTorchGroupedMoELoRAFn(torch.autograd.Function):
         use_fused_epilogue: bool,
         use_triton_skinny: bool,
         recompute_down_for_router_grad: bool,
+        debug_label: str = "MoE",
     ) -> torch.Tensor:
         T, H = x.shape
         top_k = topk_idx.shape[1]
@@ -671,8 +674,11 @@ class _WayTorchGroupedMoELoRAFn(torch.autograd.Function):
         # Permute tokens [T, H] -> [T * top_k, H] + build inv_idx [T, top_k]
         x_perm, inv_idx = moe_permute_gather(x, sorted_idx, top_k, compute_inv=True)
 
+        debug_checkpoint(f"forward: {debug_label} routing sort + permute gather")
+
         # 1) Gate+Up grouped base GEMM: [M, H] @ [E, H, 2*I] -> [M, 2*I]
         gu = _grouped_mm_2d3d(x_perm, W_gate_up.transpose(1, 2), offs, use_grouped_mm)
+        debug_checkpoint(f"forward: {debug_label} gate/up base grouped_mm")
 
         # 2) Gate+Up grouped LoRA + SwiGLU (Tensor-Core fused epilogue eliminates lora_g & lora_u HBM traffic!)
         h_gu = None
@@ -719,6 +725,7 @@ class _WayTorchGroupedMoELoRAFn(torch.autograd.Function):
                 mid = fused_swiglu_fwd(gu)
         else:
             mid = fused_swiglu_fwd(gu)
+        debug_checkpoint(f"forward: {debug_label} gate/up LoRA + SwiGLU")
 
         # 3) Down grouped base GEMM + Down grouped LoRA (in-place Tensor-Core epilogue eliminates 402 MB lora_down!)
         out_perm = _grouped_mm_2d3d(mid, W_down.transpose(1, 2), offs, use_grouped_mm)
@@ -744,8 +751,11 @@ class _WayTorchGroupedMoELoRAFn(torch.autograd.Function):
                 lora_down = _grouped_mm_2d3d(h_down, B_down.transpose(1, 2), offs, use_grouped_mm)
                 out_perm.add_(lora_down, alpha=scale_down)
 
+        debug_checkpoint(f"forward: {debug_label} down base grouped_mm + down LoRA")
+
         # 4) Weighted unpermute + optional fused shared expert & residual add
         y = moe_unpermute_weighted(out_perm, inv_idx, topk_weight, shared_out, residual)
+        debug_checkpoint(f"forward: {debug_label} weighted unpermute")
 
         # Save minimal tensors (NEVER save x_perm, mid, or separate h_g/h_u!)
         need_router_grad = bool(ctx.needs_input_grad is not None and ctx.needs_input_grad[2])
@@ -785,6 +795,7 @@ class _WayTorchGroupedMoELoRAFn(torch.autograd.Function):
         ctx.use_fused_epilogue = use_fused_epilogue
         ctx.use_triton_skinny = use_triton_skinny
         ctx.recompute_down_for_router_grad = recompute_down_for_router_grad
+        ctx.debug_label = debug_label
         return y
 
     @staticmethod
@@ -813,6 +824,8 @@ class _WayTorchGroupedMoELoRAFn(torch.autograd.Function):
         use_epi = ctx.use_fused_epilogue
         use_skinny = ctx.use_triton_skinny
         I = W_down.shape[2]
+        dbg = f"backward: {ctx.debug_label}"
+        debug_checkpoint(f"{dbg} start (all downstream backward work done)")
         # Note input indices shifted by +1 from index 4 onward because `residual` is input 4:
         # 0:x, 1:topk_idx, 2:topk_weight, 3:shared_out, 4:residual,
         # 5:W_gate_up, 6:W_down, 7:A_gate_up, 8:B_gate, 9:B_up, 10:A_down, 11:B_down
@@ -845,9 +858,11 @@ class _WayTorchGroupedMoELoRAFn(torch.autograd.Function):
         )
         d_shared = dy if need_d_shared else None
         d_residual = dy if need_d_residual else None
+        debug_checkpoint(f"{dbg} down recompute for router grad + weighted unpermute bwd")
 
         # 2) Down proj backward: d_mid = d_out_perm @ W_down + scale_down * (d_out_perm @ B_down) @ A_down
         d_mid = _grouped_mm_2d3d(d_out_perm, W_down, offs, use_gmm)
+        debug_checkpoint(f"{dbg} down base dgrad grouped_mm")
         d_W_down = None
         d_A_down = None
         d_B_down = None
@@ -858,6 +873,7 @@ class _WayTorchGroupedMoELoRAFn(torch.autograd.Function):
                 d_B_down = _grouped_mm_2d2d_dw(d_out_perm, h_down, offs, counts, use_gmm)
                 if ctx.scale_down != 1.0:
                     d_B_down.mul_(ctx.scale_down)
+                debug_checkpoint(f"{dbg} B_down wgrad grouped_mm (2d x 2d)")
 
             if (
                 ctx.needs_input_grad[10]
@@ -880,6 +896,7 @@ class _WayTorchGroupedMoELoRAFn(torch.autograd.Function):
                     )
                 else:
                     d_mid.add_(_grouped_mm_2d3d(d_h_down, A_down, offs, use_gmm))
+                debug_checkpoint(f"{dbg} down LoRA dgrad (dropout={ctx.p_down > 0.0})")
 
         # 3) Fused SwiGLU backward (recomputes `mid` in the same kernel pass if needed!)
         need_mid = (A_down is not None and ctx.needs_input_grad[10]) or ctx.needs_input_grad[6]
@@ -887,6 +904,7 @@ class _WayTorchGroupedMoELoRAFn(torch.autograd.Function):
         d_gu, mid_from_bwd = fused_swiglu_bwd(d_mid, gu, recompute_h=recompute_mid_now)
         if mid_from_bwd is not None:
             mid_recomputed = mid_from_bwd
+        debug_checkpoint(f"{dbg} SwiGLU bwd")
 
         if ctx.needs_input_grad[6]:  # W_down (usually frozen)
             d_W_down = _grouped_mm_2d2d_dw(d_out_perm, mid_recomputed, offs, counts, use_gmm)
@@ -898,9 +916,11 @@ class _WayTorchGroupedMoELoRAFn(torch.autograd.Function):
                 else mid_recomputed
             )
             d_A_down = _grouped_mm_2d2d_dw(d_h_down, mid_for_lora, offs, counts, use_gmm)
+            debug_checkpoint(f"{dbg} W_down / A_down wgrad grouped_mm (2d x 2d)")
 
         # 4) Gate+Up proj backward (zero-copy strided slices dg/du/h_g/h_u + in-place Triton LoRA dx add!)
         d_x_perm = _grouped_mm_2d3d(d_gu, W_gate_up, offs, use_gmm) if ctx.needs_input_grad[0] else None
+        debug_checkpoint(f"{dbg} gate/up base dgrad grouped_mm")
         d_W_gate_up = None
         d_A_gate_up = None
         d_B_gate = None
@@ -930,6 +950,7 @@ class _WayTorchGroupedMoELoRAFn(torch.autograd.Function):
                 d_B_up = _grouped_mm_2d2d_dw(du, h_u, offs, counts, use_gmm)
                 if ctx.scale_up != 1.0:
                     d_B_up.mul_(ctx.scale_up)
+            debug_checkpoint(f"{dbg} x_perm regather + B_gate / B_up wgrad grouped_mm (2d x 2d)")
 
             if ctx.needs_input_grad[7] or ctx.needs_input_grad[0]:
                 if use_skinny and HAS_TRITON and d_gu.is_cuda and d_gu.dtype == torch.bfloat16 and r_gu <= 64:
@@ -940,6 +961,7 @@ class _WayTorchGroupedMoELoRAFn(torch.autograd.Function):
                     d_hg = _skinny_grouped_mm(dg, B_gate, offs, False, use_skinny, use_gmm, scale=ctx.scale_gate)
                     d_hu = _skinny_grouped_mm(du, B_up, offs, False, use_skinny, use_gmm, scale=ctx.scale_up)
                     d_h_gu = torch.cat([d_hg, d_hu], dim=-1)
+                debug_checkpoint(f"{dbg} d_h_gate_up (dg @ B_gate, du @ B_up)")
 
                 if ctx.p_gate > 0.0 or ctx.p_up > 0.0:
                     d_hg_s = d_h_gu[:, :r_gu]
@@ -952,6 +974,7 @@ class _WayTorchGroupedMoELoRAFn(torch.autograd.Function):
                         d_A_gate = _grouped_mm_2d2d_dw(d_hg_s, x_perm_gate, offs, counts, use_gmm)
                         d_A_up = _grouped_mm_2d2d_dw(d_hu_s, x_perm_up, offs, counts, use_gmm)
                         d_A_gate_up = torch.cat([d_A_gate, d_A_up], dim=1)
+                        debug_checkpoint(f"{dbg} A_gate / A_up wgrad grouped_mm with dropout (2d x 2d)")
 
                     if ctx.needs_input_grad[0] and d_x_perm is not None:
                         dx_g = _grouped_mm_2d3d(d_hg_s, A_gate_up[:, :r_gu, :], offs, use_gmm)
@@ -963,9 +986,11 @@ class _WayTorchGroupedMoELoRAFn(torch.autograd.Function):
                         if ctx.p_up > 0.0:
                             _seeded_dropout(dx_u, ctx.p_up, ctx.seed_up, out=dx_u)
                         d_x_perm.add_(dx_u)
+                        debug_checkpoint(f"{dbg} gate/up LoRA dgrad grouped_mm with dropout (K=rank)")
                 else:
                     if ctx.needs_input_grad[7]:
                         d_A_gate_up = _grouped_mm_2d2d_dw(d_h_gu, x_perm, offs, counts, use_gmm)
+                        debug_checkpoint(f"{dbg} A_gate_up wgrad grouped_mm (2d x 2d)")
 
                     if ctx.needs_input_grad[0] and d_x_perm is not None:
                         if use_epi and HAS_TRITON and d_x_perm.is_cuda and d_x_perm.dtype == torch.bfloat16 and A_gate_up.shape[1] <= 64:
@@ -974,9 +999,11 @@ class _WayTorchGroupedMoELoRAFn(torch.autograd.Function):
                             )
                         else:
                             d_x_perm.add_(_grouped_mm_2d3d(d_h_gu, A_gate_up, offs, use_gmm))
+                        debug_checkpoint(f"{dbg} gate/up LoRA dgrad")
 
         # 5) Deterministic zero-atomic gather-sum back to [T, H]
         d_x = moe_permute_gather_bwd(d_x_perm, inv_idx) if d_x_perm is not None else None
+        debug_checkpoint(f"{dbg} permute gather bwd (end)")
 
         return (
             d_x,
@@ -991,6 +1018,7 @@ class _WayTorchGroupedMoELoRAFn(torch.autograd.Function):
             d_B_up,
             d_A_down,
             d_B_down,
+            None,
             None,
             None,
             None,
@@ -1029,6 +1057,7 @@ def grouped_moe_lora_forward(
     use_triton_skinny: bool = True,
     recompute_down_for_router_grad: bool = False,
     residual: Optional[torch.Tensor] = None,
+    debug_label: str = "MoE",
 ) -> torch.Tensor:
     """Invoke the Hopper Grouped MoE + Grouped LoRA autograd function."""
     return _WayTorchGroupedMoELoRAFn.apply(
@@ -1055,4 +1084,5 @@ def grouped_moe_lora_forward(
         bool(use_fused_epilogue),
         bool(use_triton_skinny),
         bool(recompute_down_for_router_grad),
+        str(debug_label),
     )

@@ -13,6 +13,7 @@ import torch
 import torch.nn as nn
 
 from ..context import WayTorchConfig
+from ..debug import debug_mark
 from ..kernels.rmsnorm import WayTorchRMSNorm, fused_add_rmsnorm
 from .kda import WayTorchKimiDeltaAttention
 from .mla import WayTorchMultiLatentAttention
@@ -72,6 +73,8 @@ class WayTorchDecoderLayer(nn.Module):
         position_embeddings: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         **kwargs,
     ):
+        dbg = f"layer {self.layer_idx}"
+        hidden_states = debug_mark(hidden_states, f"{dbg} input")
         residual = hidden_states
         normed_attn_in = self.input_layernorm(hidden_states)
 
@@ -98,6 +101,9 @@ class WayTorchDecoderLayer(nn.Module):
                 **kwargs,
             )
 
+        attn_kind = "MLA" if self.attention_layer_type == "attention" else "KDA"
+        attn_out = debug_mark(attn_out, f"{dbg} {attn_kind} attention output")
+
         # Fused Residual-Add + Post-Attention RMSNorm in ONE HBM pass (forward & backward!)
         normed_mlp_in, residual = fused_add_rmsnorm(
             attn_out,
@@ -108,7 +114,8 @@ class WayTorchDecoderLayer(nn.Module):
 
         # Fuse `residual + mlp_out` directly inside MoE unpermute kernel (saves 13.8 GB/step HBM3!)
         if isinstance(self.mlp, WayTorchSparseMoeBlock):
-            hidden_states, router_logits = self.mlp(normed_mlp_in, residual=residual)
+            normed_mlp_in = debug_mark(normed_mlp_in, f"{dbg} MoE input (post-attention RMSNorm output)")
+            hidden_states, router_logits = self.mlp(normed_mlp_in, residual=residual, debug_label=f"{dbg} MoE")
         else:
             mlp_out = self.mlp(normed_mlp_in)
             if isinstance(mlp_out, tuple):
@@ -116,6 +123,7 @@ class WayTorchDecoderLayer(nn.Module):
             else:
                 router_logits = None
             hidden_states = residual + mlp_out
+        hidden_states = debug_mark(hidden_states, f"{dbg} output")
 
         outputs = (hidden_states,)
         if output_attentions:
