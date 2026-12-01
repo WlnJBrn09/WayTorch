@@ -38,7 +38,13 @@ from waytorch_ling.kernels.conv1d import (
 from waytorch_ling.kernels.fused_ce import fused_causal_lm_cross_entropy
 from waytorch_ling.kernels.kda_prep import fused_kda_unpack_fgb
 from waytorch_ling.kernels.lora_linear import FastLoRALinear, FusedMultiLoRALinear
-from waytorch_ling.kernels.moe_grouped_lora import grouped_moe_lora_forward
+from waytorch_ling.kernels.moe_grouped_lora import (
+    _get_grouped_mm_op,
+    _grouped_mm_2d2d_dw,
+    _grouped_mm_2d3d,
+    _seeded_dropout,
+    grouped_moe_lora_forward,
+)
 from waytorch_ling.kernels.rmsnorm import fused_add_rmsnorm, fused_rmsnorm, rmsnorm_reference
 from waytorch_ling.kernels.rope import _interleaved_rope_reference, fused_interleaved_rope, fused_mla_rope_assemble
 from waytorch_ling.kernels.router import WayTorchBailingGate
@@ -53,13 +59,15 @@ RTOL = 2e-2 if DTYPE == torch.bfloat16 else 1e-4
 class _MockPEFTLinear(nn.Module):
     """Minimal PEFT LoraLayer-compatible wrapper for dependency-free unit testing."""
 
-    def __init__(self, base: nn.Linear, r: int = 8, alpha: float = 16.0):
+    def __init__(self, base: nn.Linear, r: int = 8, alpha: float = 16.0, lora_dropout: float = 0.0):
         super().__init__()
         self.base_layer = base
         self.base_layer.weight.requires_grad_(False)
         self.active_adapters = ["default"]
         self.scaling = {"default": alpha / r}
-        self.lora_dropout = nn.ModuleDict({"default": nn.Identity()})
+        self.lora_dropout = nn.ModuleDict(
+            {"default": nn.Dropout(p=lora_dropout) if lora_dropout > 0.0 else nn.Identity()}
+        )
         a = nn.Linear(base.in_features, r, bias=False, device=base.weight.device, dtype=base.weight.dtype)
         b = nn.Linear(r, base.out_features, bias=False, device=base.weight.device, dtype=base.weight.dtype)
         nn.init.normal_(a.weight, std=0.05)
@@ -68,17 +76,30 @@ class _MockPEFTLinear(nn.Module):
         self.lora_B = nn.ModuleDict({"default": b})
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.base_layer(x) + self.lora_B["default"](self.lora_A["default"](x)) * self.scaling["default"]
+        x_d = self.lora_dropout["default"](x)
+        return self.base_layer(x) + self.lora_B["default"](self.lora_A["default"](x_d)) * self.scaling["default"]
 
 
 class _MockBailingMLP(nn.Module):
-    def __init__(self, hidden_size: int, intermediate_size: int, r: int = 8):
+    def __init__(self, hidden_size: int, intermediate_size: int, r: int = 8, lora_dropout: float = 0.0):
         super().__init__()
         self.hidden_size = hidden_size
         self.intermediate_size = intermediate_size
-        self.gate_proj = _MockPEFTLinear(nn.Linear(hidden_size, intermediate_size, bias=False, device=DEVICE, dtype=DTYPE), r=r)
-        self.up_proj = _MockPEFTLinear(nn.Linear(hidden_size, intermediate_size, bias=False, device=DEVICE, dtype=DTYPE), r=r)
-        self.down_proj = _MockPEFTLinear(nn.Linear(intermediate_size, hidden_size, bias=False, device=DEVICE, dtype=DTYPE), r=r)
+        self.gate_proj = _MockPEFTLinear(
+            nn.Linear(hidden_size, intermediate_size, bias=False, device=DEVICE, dtype=DTYPE),
+            r=r,
+            lora_dropout=lora_dropout,
+        )
+        self.up_proj = _MockPEFTLinear(
+            nn.Linear(hidden_size, intermediate_size, bias=False, device=DEVICE, dtype=DTYPE),
+            r=r,
+            lora_dropout=lora_dropout,
+        )
+        self.down_proj = _MockPEFTLinear(
+            nn.Linear(intermediate_size, hidden_size, bias=False, device=DEVICE, dtype=DTYPE),
+            r=r,
+            lora_dropout=lora_dropout,
+        )
         self.act_fn = F.silu
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -105,13 +126,23 @@ class _MockBailingGate(nn.Module):
 
 
 class _MockBailingSparseMoeBlock(nn.Module):
-    def __init__(self, hidden_size: int, moe_intermediate: int, num_experts: int, top_k: int, r: int = 8):
+    def __init__(
+        self,
+        hidden_size: int,
+        moe_intermediate: int,
+        num_experts: int,
+        top_k: int,
+        r: int = 8,
+        lora_dropout: float = 0.0,
+    ):
         super().__init__()
         self.config = type("Cfg", (), {"num_experts_per_tok": top_k, "num_shared_experts": 1})()
         self.num_experts_per_tok = top_k
         self.gate = _MockBailingGate(hidden_size, num_experts, top_k)
-        self.experts = nn.ModuleList([_MockBailingMLP(hidden_size, moe_intermediate, r=r) for _ in range(num_experts)])
-        self.shared_experts = _MockBailingMLP(hidden_size, moe_intermediate, r=r)
+        self.experts = nn.ModuleList(
+            [_MockBailingMLP(hidden_size, moe_intermediate, r=r, lora_dropout=lora_dropout) for _ in range(num_experts)]
+        )
+        self.shared_experts = _MockBailingMLP(hidden_size, moe_intermediate, r=r, lora_dropout=lora_dropout)
 
     def forward(self, hidden_states: torch.Tensor):
         identity = hidden_states
@@ -448,6 +479,283 @@ class TestWayTorchGPUParity(unittest.TestCase):
         torch.testing.assert_close(gw, gr, atol=ATOL, rtol=RTOL)
         torch.testing.assert_close(bw, br, atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(fused.grad, f_ref.grad, atol=ATOL, rtol=RTOL)
+
+    def test_moe_routed_expert_lora_dropout(self):
+        from unittest.mock import patch as mock_patch
+
+        class _Wrapper(nn.Module):
+            def __init__(self, moe_block: nn.Module):
+                super().__init__()
+                self.moe = moe_block
+
+            def forward(self, x):
+                return self.moe(x)
+
+        ref_wrap = _Wrapper(
+            _MockBailingSparseMoeBlock(
+                hidden_size=64, moe_intermediate=32, num_experts=8, top_k=2, r=8, lora_dropout=0.25
+            )
+        )
+        wt_wrap = copy.deepcopy(ref_wrap)
+        stats = patch_ling_model(wt_wrap, WayTorchConfig())
+        self.assertEqual(stats.moe_blocks_patched, 1)
+        wt_moe = wt_wrap.moe
+
+        # Patching must preserve routed-expert LoRA dropout probabilities
+        self.assertAlmostEqual(wt_moe.dropout_gate, 0.25)
+        self.assertAlmostEqual(wt_moe.dropout_up, 0.25)
+        self.assertAlmostEqual(wt_moe.dropout_down, 0.25)
+
+        # eval() disables dropout and matches stock PEFT eval() output
+        ref_wrap.eval()
+        wt_wrap.eval()
+        x = torch.randn(1, 24, 64, device=DEVICE, dtype=DTYPE)
+        y_ref_eval, _ = ref_wrap(x)
+        y_wt_eval, _ = wt_wrap(x)
+        torch.testing.assert_close(y_wt_eval, y_ref_eval, atol=ATOL * 2, rtol=RTOL * 2)
+
+        # train() applies stochastic dropout (two passes differ from eval and from each other)
+        wt_wrap.train()
+        y_tr1, _ = wt_wrap(x)
+        y_tr2, _ = wt_wrap(x)
+        self.assertFalse(torch.allclose(y_tr1, y_tr2))
+        self.assertFalse(torch.allclose(y_tr1, y_wt_eval))
+
+        # Exact forward & backward gradient parity under fixed dropout seeds against explicit autograd
+        x_wt = x.detach().clone().requires_grad_(True)
+        x_ref = x.detach().clone().requires_grad_(True)
+        dy = torch.randn_like(x)
+
+        topk_idx, topk_weight_wt, _ = wt_moe.gate(x_wt)
+        topk_weight_wt = topk_weight_wt.detach().clone().requires_grad_(True)
+        topk_weight_ref = topk_weight_wt.detach().clone().requires_grad_(True)
+
+        A_gu_ref = wt_moe.A_gate_up.detach().clone().requires_grad_(True)
+        B_g_ref = wt_moe.B_gate.detach().clone().requires_grad_(True)
+        B_u_ref = wt_moe.B_up.detach().clone().requires_grad_(True)
+        A_d_ref = wt_moe.A_down.detach().clone().requires_grad_(True)
+        B_d_ref = wt_moe.B_down.detach().clone().requires_grad_(True)
+
+        seeds = [101, 202, 303]
+        with mock_patch("waytorch_ling.kernels.moe_grouped_lora._sample_dropout_seed", side_effect=seeds):
+            y_wt = grouped_moe_lora_forward(
+                x=x_wt.reshape(-1, 64),
+                topk_idx=topk_idx,
+                topk_weight=topk_weight_wt,
+                shared_out=None,
+                W_gate_up=wt_moe.W_gate_up,
+                W_down=wt_moe.W_down,
+                A_gate_up=wt_moe.A_gate_up,
+                B_gate=wt_moe.B_gate,
+                B_up=wt_moe.B_up,
+                A_down=wt_moe.A_down,
+                B_down=wt_moe.B_down,
+                scale_gate=wt_moe.scale_gate,
+                scale_up=wt_moe.scale_up,
+                scale_down=wt_moe.scale_down,
+                dropout_gate=0.3,
+                dropout_up=0.2,
+                dropout_down=0.25,
+                training=True,
+            ).view_as(x_wt)
+        (y_wt * dy).sum().backward()
+
+        # Reference autograd with identical permuted masks
+        flat_topk = topk_idx.reshape(-1)
+        sorted_idx = torch.argsort(flat_topk.to(torch.int32), stable=False).to(torch.int32)
+        counts = torch.bincount(flat_topk.to(torch.int64), minlength=8)
+        offs = torch.cumsum(counts, dim=0, dtype=torch.int32).tolist()
+        tok_ids = torch.div(sorted_idx, 2, rounding_mode="floor").long()
+        x_perm = x_ref.reshape(-1, 64).index_select(0, tok_ids)
+        x_perm_g = _seeded_dropout(x_perm, 0.3, seeds[0])
+        x_perm_u = _seeded_dropout(x_perm, 0.2, seeds[1])
+        r_gu = B_g_ref.shape[2]
+        I = wt_moe.W_down.shape[2]
+
+        mid_chunks = []
+        prev = 0
+        for e, end in enumerate(offs):
+            if end > prev:
+                xp = x_perm[prev:end]
+                g = F.linear(xp, wt_moe.W_gate_up[e, :I]) + wt_moe.scale_gate * F.linear(
+                    F.linear(x_perm_g[prev:end], A_gu_ref[e, :r_gu]), B_g_ref[e]
+                )
+                u = F.linear(xp, wt_moe.W_gate_up[e, I:]) + wt_moe.scale_up * F.linear(
+                    F.linear(x_perm_u[prev:end], A_gu_ref[e, r_gu:]), B_u_ref[e]
+                )
+                mid_chunks.append(F.silu(g) * u)
+            prev = end
+        mid_perm = torch.cat(mid_chunks, dim=0)
+        mid_perm_d = _seeded_dropout(mid_perm, 0.25, seeds[2])
+
+        out_chunks = []
+        prev = 0
+        for e, end in enumerate(offs):
+            if end > prev:
+                out_chunks.append(
+                    F.linear(mid_perm[prev:end], wt_moe.W_down[e])
+                    + wt_moe.scale_down * F.linear(F.linear(mid_perm_d[prev:end], A_d_ref[e]), B_d_ref[e])
+                )
+            prev = end
+        out_perm = torch.cat(out_chunks, dim=0)
+        inv_idx = torch.empty_like(sorted_idx)
+        inv_idx.scatter_(0, sorted_idx.long(), torch.arange(sorted_idx.numel(), device=DEVICE, dtype=torch.int32))
+        gathered = out_perm.index_select(0, inv_idx.long()).view(24, 2, 64)
+        y_ref = (gathered.float() * topk_weight_ref.float().unsqueeze(-1)).sum(dim=1).to(DTYPE).view_as(x_ref)
+        (y_ref * dy).sum().backward()
+
+        torch.testing.assert_close(y_wt, y_ref, atol=ATOL * 2, rtol=RTOL * 2)
+        torch.testing.assert_close(x_wt.grad, x_ref.grad, atol=ATOL * 2, rtol=RTOL * 2)
+        torch.testing.assert_close(topk_weight_wt.grad, topk_weight_ref.grad, atol=ATOL * 2, rtol=RTOL * 2)
+        torch.testing.assert_close(wt_moe.A_gate_up.grad, A_gu_ref.grad, atol=ATOL * 2, rtol=RTOL * 2)
+        torch.testing.assert_close(wt_moe.B_gate.grad, B_g_ref.grad, atol=ATOL * 2, rtol=RTOL * 2)
+        torch.testing.assert_close(wt_moe.B_up.grad, B_u_ref.grad, atol=ATOL * 2, rtol=RTOL * 2)
+        torch.testing.assert_close(wt_moe.A_down.grad, A_d_ref.grad, atol=ATOL * 2, rtol=RTOL * 2)
+        torch.testing.assert_close(wt_moe.B_down.grad, B_d_ref.grad, atol=ATOL * 2, rtol=RTOL * 2)
+
+    def test_causal_lm_fused_ce_with_zero_scaled_mtp(self):
+        from types import SimpleNamespace
+
+        H, V = 64, 256
+
+        class _MockModelOutput:
+            def __init__(self, last_hidden_state, mtp_hidden_states):
+                self.last_hidden_state = last_hidden_state
+                self.mtp_hidden_states = mtp_hidden_states
+                self.past_key_values = None
+                self.hidden_states = None
+                self.attentions = None
+                self.router_logits = None
+
+            def __getitem__(self, idx):
+                return self.last_hidden_state if idx == 0 else None
+
+        class _MockInnerModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.embed = nn.Embedding(V, H, device=DEVICE, dtype=DTYPE)
+                self.main_proj = nn.Linear(H, H, bias=False, device=DEVICE, dtype=DTYPE)
+                self.mtp_proj = nn.Linear(H, H, bias=False, device=DEVICE, dtype=DTYPE)
+                self.mtp_calls = 0
+
+            def forward(self, input_ids=None, **kwargs):
+                h = self.main_proj(self.embed(input_ids))
+                self.mtp_calls += 1
+                mtp_h = self.mtp_proj(h)
+                return _MockModelOutput(h, [mtp_h])
+
+        class _MockCausalLM(nn.Module):
+            def __init__(self, mtp_scale: float):
+                super().__init__()
+                self.config = SimpleNamespace(
+                    vocab_size=V,
+                    output_attentions=False,
+                    output_hidden_states=False,
+                    output_router_logits=False,
+                    use_return_dict=True,
+                    mtp_loss_scaling_factor=mtp_scale,
+                )
+                self.model = _MockInnerModel()
+                self.lm_head = nn.Linear(H, V, bias=False, device=DEVICE, dtype=DTYPE)
+                self.lm_head.weight.requires_grad_(False)
+                self.num_nextn_predict_layers = 1
+                self.mtp_loss_scaling_factor = mtp_scale
+                self.orig_forward_calls = 0
+
+            def forward(self, input_ids=None, labels=None, **kwargs):
+                self.orig_forward_calls += 1
+                out = self.model(input_ids=input_ids, **kwargs)
+                logits = self.lm_head(out.last_hidden_state).float()
+                loss = F.cross_entropy(logits[:, :-1].reshape(-1, V), labels[:, 1:].reshape(-1), ignore_index=-100)
+                mtp_logits = self.lm_head(out.mtp_hidden_states[0]).float()
+                shift_mtp = torch.cat([labels[:, 1:], torch.full_like(labels[:, :1], -100)], dim=-1)
+                mtp_loss = F.cross_entropy(
+                    mtp_logits[:, :-1].reshape(-1, V), shift_mtp[:, 1:].reshape(-1), ignore_index=-100
+                )
+                loss = loss + self.mtp_loss_scaling_factor * mtp_loss
+                return SimpleNamespace(loss=loss, logits=logits)
+
+        # Published Ling-3.0-tiny-base config: num_nextn_predict_layers=1, mtp_loss_scaling_factor=0
+        ref_lm = _MockCausalLM(mtp_scale=0.0)
+        wt_lm = copy.deepcopy(ref_lm)
+        stats = patch_ling_model(wt_lm, WayTorchConfig(use_cce_if_available=False))
+        self.assertTrue(stats.causal_lm_ce_patched)
+
+        input_ids = torch.randint(0, V, (1, 32), device=DEVICE)
+        labels = input_ids.clone()
+        labels[:, :12] = -100
+
+        out_ref = ref_lm(input_ids=input_ids, labels=labels)
+        out_ref.loss.backward()
+
+        out_wt = wt_lm(input_ids=input_ids, labels=labels)
+        out_wt.loss.backward()
+
+        # Fused CE path must run (not orig_forward), MTP layer must still execute, and loss/grads must match
+        self.assertEqual(wt_lm.orig_forward_calls, 0)
+        self.assertEqual(wt_lm.model.mtp_calls, 1)
+        self.assertIsNone(out_wt.logits)
+        torch.testing.assert_close(out_wt.loss, out_ref.loss, atol=1e-2, rtol=1e-2)
+        torch.testing.assert_close(wt_lm.model.main_proj.weight.grad, ref_lm.model.main_proj.weight.grad, atol=ATOL, rtol=RTOL)
+
+        # Nonzero mtp_loss_scaling_factor must preserve stock orig_forward MTP loss
+        wt_lm.mtp_loss_scaling_factor = 0.3
+        out_nz = wt_lm(input_ids=input_ids, labels=labels)
+        self.assertEqual(wt_lm.orig_forward_calls, 1)
+        self.assertIsNotNone(out_nz.logits)
+
+    def test_grouped_mm_aten_dispatch_and_zero_sync_fallback(self):
+        from unittest.mock import patch as mock_patch
+
+        # Simulate PyTorch 2.8.0+cu128 where torch._grouped_mm & F.grouped_mm are absent
+        # but torch.ops.aten._grouped_mm exists
+        sentinel_op = object()
+        fake_aten_pkt = type("_Pkt", (), {"default": sentinel_op})()
+        fake_ops = type("_Ops", (), {"aten": type("_Aten", (), {"_grouped_mm": fake_aten_pkt})()})()
+        with (
+            mock_patch.object(torch, "_grouped_mm", None, create=True),
+            mock_patch.object(F, "grouped_mm", None, create=True),
+            mock_patch.object(torch, "ops", fake_ops),
+        ):
+            self.assertIs(_get_grouped_mm_op(), sentinel_op)
+
+        # Verify fallback 2d3d and 2d2d_dw numerics (with empty experts) and zero GPU sync on CUDA
+        E, M, K, N = 8, 40, 32, 24
+        counts = torch.tensor([8, 0, 12, 0, 6, 14, 0, 0], device=DEVICE, dtype=torch.int64)
+        offs = torch.cumsum(counts, dim=0, dtype=torch.int32)
+        mat_a = torch.randn(M, K, device=DEVICE, dtype=DTYPE)
+        mat_b = torch.randn(E, K, N, device=DEVICE, dtype=DTYPE)
+        mat_c = torch.randn(M, N, device=DEVICE, dtype=DTYPE)
+
+        # Reference on CPU
+        ref_2d3d = torch.empty((M, N), device=DEVICE, dtype=DTYPE)
+        ref_dw = torch.zeros((E, N, K), device=DEVICE, dtype=DTYPE)
+        prev = 0
+        for e, end in enumerate(offs.tolist()):
+            if end > prev:
+                ref_2d3d[prev:end] = mat_a[prev:end] @ mat_b[e]
+                ref_dw[e] = mat_c[prev:end].t() @ mat_a[prev:end]
+            prev = end
+
+        if DEVICE.type == "cuda":
+            # Warm up Triton compilation before enabling strict zero-sync enforcement
+            _ = _grouped_mm_2d3d(mat_a, mat_b, offs, use_grouped_mm=False)
+            _ = _grouped_mm_2d2d_dw(mat_c, mat_a, offs, counts, use_grouped_mm=False)
+            torch.cuda.synchronize()
+            torch.cuda.set_sync_debug_mode("error")
+            try:
+                out_2d3d = _grouped_mm_2d3d(mat_a, mat_b, offs, use_grouped_mm=False)
+                out_dw = _grouped_mm_2d2d_dw(mat_c, mat_a, offs, counts, use_grouped_mm=False)
+            finally:
+                torch.cuda.set_sync_debug_mode("default")
+        else:
+            out_2d3d = _grouped_mm_2d3d(mat_a, mat_b, offs, use_grouped_mm=False)
+            out_dw = _grouped_mm_2d2d_dw(mat_c, mat_a, offs, counts, use_grouped_mm=False)
+
+        torch.testing.assert_close(out_2d3d, ref_2d3d, atol=ATOL, rtol=RTOL)
+        torch.testing.assert_close(out_dw, ref_dw, atol=ATOL, rtol=RTOL)
+        for empty_e in (1, 3, 6, 7):
+            self.assertEqual(out_dw[empty_e].abs().max().item(), 0.0)
 
 
 if __name__ == "__main__":

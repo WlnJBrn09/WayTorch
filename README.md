@@ -46,7 +46,7 @@ cd WayTorch
 bash scripts/setup_h100.sh
 ```
 
-`scripts/setup_h100.sh` installs PyTorch 2.7+ (Hopper `sm_90a` `torch._grouped_mm`), Triton, `fla-core`, FlashAttention-3 (with FA2/SDPA fallback), optional Apple `cut-cross-entropy`, installs `waytorch-ling`, runs the full GPU numerical parity suite, checks for zero CPU-GPU syncs, and sweeps batch/kernel settings to find your H100's peak sustainable tokens/sec.
+`scripts/setup_h100.sh` preserves a preinstalled CUDA PyTorch >= 2.7 image (or installs stable CUDA 12.8 PyTorch >= 2.7), pins `transformers==4.57.6` for `modeling_bailing_moe_v3.py` compatibility, installs `fla-core`, FlashAttention-3 (with FA2/SDPA fallback), optional Apple `cut-cross-entropy`, installs `waytorch-ling`, runs the full GPU numerical parity suite, checks for zero CPU-GPU syncs, and sweeps batch/kernel settings to find your H100's peak sustainable tokens/sec.
 
 ### 2. Drop-In Usage in Any SFT or Layer-Addition Training Loop
 

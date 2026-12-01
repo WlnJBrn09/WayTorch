@@ -1011,9 +1011,210 @@ class TestWayTorchMathEquivalence(unittest.TestCase):
                         )
                         call_count += 1
 
-        # Sanity check: ensure we actually verified all Triton kernels (18+ in final single-H100 build)!
-        self.assertGreaterEqual(len(kernel_defs), 18)
-        self.assertGreaterEqual(call_count, 18)
+        # Sanity check: ensure we actually verified all Triton kernels (21+ including dropout & grouped_mm fallbacks)!
+        self.assertGreaterEqual(len(kernel_defs), 21)
+        self.assertGreaterEqual(call_count, 21)
+
+    def test_grouped_moe_lora_with_dropout_fwd_bwd_exact(self):
+        """Verify routed-expert LoRA dropout forward and backward math against finite differences."""
+        E, top_k, T, H, I, r = 8, 2, 10, 12, 6, 4
+        sg, su, sd = 1.5, 1.5, 2.0
+        p_g, p_u, p_d = 0.3, 0.2, 0.25
+
+        W_g = self.rng.standard_normal((E, I, H)) * 0.1
+        W_u = self.rng.standard_normal((E, I, H)) * 0.1
+        W_d = self.rng.standard_normal((E, H, I)) * 0.1
+        A_g = self.rng.standard_normal((E, r, H)) * 0.1
+        B_g = self.rng.standard_normal((E, I, r)) * 0.1
+        A_u = self.rng.standard_normal((E, r, H)) * 0.1
+        B_u = self.rng.standard_normal((E, I, r)) * 0.1
+        A_d = self.rng.standard_normal((E, r, I)) * 0.1
+        B_d = self.rng.standard_normal((E, H, r)) * 0.1
+
+        x = self.rng.standard_normal((T, H))
+        dy = self.rng.standard_normal((T, H))
+
+        # Route only to experts [0..5] so experts [6..7] remain empty
+        topk_idx = np.array([self.rng.choice(6, size=top_k, replace=False) for _ in range(T)])
+        raw_w = _sigmoid(self.rng.standard_normal((T, top_k)))
+        topk_w = (raw_w / (raw_w.sum(axis=-1, keepdims=True) + 1e-20)) * 2.5
+
+        flat_idx = topk_idx.reshape(-1)
+        sorted_idx = np.argsort(flat_idx, kind="stable")
+        inv_idx = np.empty_like(sorted_idx)
+        inv_idx[sorted_idx] = np.arange(len(sorted_idx))
+        inv_2d = inv_idx.reshape(T, top_k)
+        counts = np.bincount(flat_idx, minlength=E)
+        offs = np.cumsum(counts)
+        M = T * top_k
+
+        # Independent inverted-dropout masks M_g, M_u, M_d (representing seeded Philox masks)
+        M_g = (self.rng.random((M, H)) >= p_g).astype(np.float64) / (1.0 - p_g)
+        M_u = (self.rng.random((M, H)) >= p_u).astype(np.float64) / (1.0 - p_u)
+        M_d = (self.rng.random((M, I)) >= p_d).astype(np.float64) / (1.0 - p_d)
+
+        W_gu = np.concatenate([W_g, W_u], axis=1)
+        A_gu = np.concatenate([A_g, A_u], axis=1)
+
+        def _fwd(x_in, tw_in, ag_in, bg_in, au_in, bu_in, ad_in, bd_in):
+            xp_all = x_in[sorted_idx // top_k]
+            xg_all = xp_all * M_g
+            xu_all = xp_all * M_u
+            gu_all = np.empty((M, 2 * I))
+            hg_all = np.empty((M, r))
+            hu_all = np.empty((M, r))
+            hd_all = np.empty((M, r))
+            out_perm = np.empty((M, H))
+            prev = 0
+            for e in range(E):
+                end = offs[e]
+                if end > prev:
+                    xp = xp_all[prev:end]
+                    hg = xg_all[prev:end] @ ag_in[e].T
+                    hu = xu_all[prev:end] @ au_in[e].T
+                    hg_all[prev:end] = hg
+                    hu_all[prev:end] = hu
+                    g = xp @ W_g[e].T + sg * (hg @ bg_in[e].T)
+                    u = xp @ W_u[e].T + su * (hu @ bu_in[e].T)
+                    gu_all[prev:end, :I] = g
+                    gu_all[prev:end, I:] = u
+                    mid = _silu(g) * u
+                    mid_d = mid * M_d[prev:end]
+                    hd = mid_d @ ad_in[e].T
+                    hd_all[prev:end] = hd
+                    out_perm[prev:end] = mid @ W_d[e].T + sd * (hd @ bd_in[e].T)
+                prev = end
+            y = (out_perm[inv_2d] * tw_in[:, :, None]).sum(axis=1)
+            return y, gu_all, hg_all, hu_all, hd_all, out_perm
+
+        y, gu, h_g, h_u, h_d, out_perm = _fwd(x, topk_w, A_g, B_g, A_u, B_u, A_d, B_d)
+
+        # Analytical backward matching _WayTorchGroupedMoELoRAFn.backward with dropout masks
+        d_out_perm = np.zeros_like(out_perm)
+        d_topk_w = np.zeros_like(topk_w)
+        for t in range(T):
+            for j in range(top_k):
+                pos = inv_2d[t, j]
+                d_out_perm[pos] = dy[t] * topk_w[t, j]
+                d_topk_w[t, j] = np.dot(dy[t], out_perm[pos])
+
+        d_B_d = np.zeros_like(B_d)
+        d_A_d = np.zeros_like(A_d)
+        d_B_g = np.zeros_like(B_g)
+        d_B_u = np.zeros_like(B_u)
+        d_A_gu = np.zeros_like(A_gu)
+        d_x_perm = np.zeros((M, H))
+        x_perm = x[sorted_idx // top_k]
+
+        prev = 0
+        for e in range(E):
+            end = offs[e]
+            if end > prev:
+                dop = d_out_perm[prev:end]
+                d_B_d[e] = sd * (dop.T @ h_d[prev:end])
+                dh_d = sd * (dop @ B_d[e])
+                d_mid = dop @ W_d[e] + M_d[prev:end] * (dh_d @ A_d[e])
+
+                g_e, u_e = gu[prev:end, :I], gu[prev:end, I:]
+                sig = _sigmoid(g_e)
+                silu_g = g_e * sig
+                mid_rec = silu_g * u_e
+                dg = d_mid * u_e * sig * (1.0 + g_e * (1.0 - sig))
+                du = d_mid * silu_g
+                d_gu_e = np.concatenate([dg, du], axis=-1)
+
+                d_A_d[e] = dh_d.T @ (mid_rec * M_d[prev:end])
+                d_B_g[e] = sg * (dg.T @ h_g[prev:end])
+                d_B_u[e] = su * (du.T @ h_u[prev:end])
+                dh_g = sg * (dg @ B_g[e])
+                dh_u = su * (du @ B_u[e])
+                d_A_gu[e, :r] = dh_g.T @ (x_perm[prev:end] * M_g[prev:end])
+                d_A_gu[e, r:] = dh_u.T @ (x_perm[prev:end] * M_u[prev:end])
+                d_x_perm[prev:end] = (
+                    d_gu_e @ W_gu[e]
+                    + M_g[prev:end] * (dh_g @ A_g[e])
+                    + M_u[prev:end] * (dh_u @ A_u[e])
+                )
+            prev = end
+
+        d_x = d_x_perm[inv_2d].sum(axis=1)
+
+        for e in range(6, E):
+            np.testing.assert_array_equal(d_A_gu[e], 0.0)
+            np.testing.assert_array_equal(d_B_g[e], 0.0)
+            np.testing.assert_array_equal(d_B_u[e], 0.0)
+            np.testing.assert_array_equal(d_A_d[e], 0.0)
+            np.testing.assert_array_equal(d_B_d[e], 0.0)
+
+        def _loss(x_in, tw_in, ag_in, bg_in, au_in, bu_in, ad_in, bd_in):
+            y_, *_ = _fwd(x_in, tw_in, ag_in, bg_in, au_in, bu_in, ad_in, bd_in)
+            return float(np.sum(y_ * dy))
+
+        eps = 1e-6
+        for t in range(3):
+            for h_i in range(4):
+                xp, xm = x.copy(), x.copy()
+                xp[t, h_i] += eps
+                xm[t, h_i] -= eps
+                num = (_loss(xp, topk_w, A_g, B_g, A_u, B_u, A_d, B_d) - _loss(xm, topk_w, A_g, B_g, A_u, B_u, A_d, B_d)) / (2 * eps)
+                self.assertAlmostEqual(d_x[t, h_i], num, places=5)
+
+        active_e = int(topk_idx[0, 0])
+        for rr in range(2):
+            for cc in range(2):
+                agp, agm = A_g.copy(), A_g.copy()
+                agp[active_e, rr, cc] += eps
+                agm[active_e, rr, cc] -= eps
+                self.assertAlmostEqual(
+                    d_A_gu[active_e, rr, cc],
+                    (_loss(x, topk_w, agp, B_g, A_u, B_u, A_d, B_d) - _loss(x, topk_w, agm, B_g, A_u, B_u, A_d, B_d)) / (2 * eps),
+                    places=5,
+                )
+
+                aup, aum = A_u.copy(), A_u.copy()
+                aup[active_e, rr, cc] += eps
+                aum[active_e, rr, cc] -= eps
+                self.assertAlmostEqual(
+                    d_A_gu[active_e, r + rr, cc],
+                    (_loss(x, topk_w, A_g, B_g, aup, B_u, A_d, B_d) - _loss(x, topk_w, A_g, B_g, aum, B_u, A_d, B_d)) / (2 * eps),
+                    places=5,
+                )
+
+                adp, adm = A_d.copy(), A_d.copy()
+                adp[active_e, rr, cc] += eps
+                adm[active_e, rr, cc] -= eps
+                self.assertAlmostEqual(
+                    d_A_d[active_e, rr, cc],
+                    (_loss(x, topk_w, A_g, B_g, A_u, B_u, adp, B_d) - _loss(x, topk_w, A_g, B_g, A_u, B_u, adm, B_d)) / (2 * eps),
+                    places=5,
+                )
+
+    def test_issue1_setup_pins_and_grouped_mm_dispatch_contract(self):
+        """Verify setup pins, benchmark published config, and PyTorch 2.8 aten._grouped_mm contract."""
+        repo_root = os.path.abspath(os.path.join(_PKG_DIR, ".."))
+
+        with open(os.path.join(repo_root, "scripts", "setup_h100.sh"), "r", encoding="utf-8") as f:
+            setup_sh = f.read()
+        self.assertIn("transformers==4.57.6", setup_sh)
+        self.assertNotIn("pip install --pre torch", setup_sh)
+
+        with open(os.path.join(repo_root, "pyproject.toml"), "r", encoding="utf-8") as f:
+            pyproject = f.read()
+        self.assertIn("transformers>=4.45.0,<5.0.0", pyproject)
+
+        with open(os.path.join(repo_root, "benchmarks", "bench_ling_lora.py"), "r", encoding="utf-8") as f:
+            bench_py = f.read()
+        self.assertIn('"num_nextn_predict_layers": 1', bench_py)
+
+        with open(os.path.join(_PKG_DIR, "patcher.py"), "r", encoding="utf-8") as f:
+            patcher_py = f.read()
+        self.assertIn("mtp_loss_scaling_factor", patcher_py)
+
+        with open(os.path.join(_PKG_DIR, "kernels", "moe_grouped_lora.py"), "r", encoding="utf-8") as f:
+            moe_kernel_py = f.read()
+        self.assertIn("triton_moe_grouped_mm_2d3d", moe_kernel_py)
+        self.assertIn("triton_moe_grouped_mm_2d2d_dw", moe_kernel_py)
+        self.assertIn('getattr(aten, "_grouped_mm"', moe_kernel_py)
 
 
 if __name__ == "__main__":

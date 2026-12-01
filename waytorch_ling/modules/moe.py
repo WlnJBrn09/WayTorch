@@ -53,6 +53,9 @@ class WayTorchSparseMoeBlock(nn.Module):
         scale_down: float,
         adapter_name: str,
         wt_config: WayTorchConfig,
+        dropout_gate: float = 0.0,
+        dropout_up: float = 0.0,
+        dropout_down: float = 0.0,
     ):
         super().__init__()
         self.config = config
@@ -73,6 +76,9 @@ class WayTorchSparseMoeBlock(nn.Module):
         self.scale_gate = float(scale_gate)
         self.scale_up = float(scale_up)
         self.scale_down = float(scale_down)
+        self.dropout_gate = float(dropout_gate)
+        self.dropout_up = float(dropout_up)
+        self.dropout_down = float(dropout_down)
         self.adapter_name = adapter_name
 
     @classmethod
@@ -115,6 +121,15 @@ class WayTorchSparseMoeBlock(nn.Module):
         scale_gate = gate_exts[0].scaling
         scale_up = up_exts[0].scaling
         scale_down = down_exts[0].scaling
+        dropout_gate = gate_exts[0].dropout_p if has_gu_lora else 0.0
+        dropout_up = up_exts[0].dropout_p if has_gu_lora else 0.0
+        dropout_down = down_exts[0].dropout_p if has_down_lora else 0.0
+
+        if has_gu_lora:
+            if any(g.dropout_p != dropout_gate for g in gate_exts) or any(u.dropout_p != dropout_up for u in up_exts):
+                raise ValueError("All routed experts must share the same lora_dropout per projection.")
+        if has_down_lora and any(d.dropout_p != dropout_down for d in down_exts):
+            raise ValueError("All routed experts must share the same lora_dropout per projection.")
 
         if has_gu_lora:
             a_gu = torch.stack(
@@ -166,6 +181,9 @@ class WayTorchSparseMoeBlock(nn.Module):
             scale_down=scale_down,
             adapter_name=adapter_name,
             wt_config=wt_config,
+            dropout_gate=dropout_gate,
+            dropout_up=dropout_up,
+            dropout_down=dropout_down,
         )
 
     def forward(
@@ -212,6 +230,10 @@ class WayTorchSparseMoeBlock(nn.Module):
             scale_gate=self.scale_gate,
             scale_up=self.scale_up,
             scale_down=self.scale_down,
+            dropout_gate=self.dropout_gate,
+            dropout_up=self.dropout_up,
+            dropout_down=self.dropout_down,
+            training=self.training,
             use_grouped_mm=self.wt_config.use_grouped_mm,
             use_fused_epilogue=self.wt_config.use_fused_moe_lora_epilogue,
             use_triton_skinny=self.wt_config.use_triton_skinny_grouped_mm,

@@ -68,7 +68,7 @@ LING_3_0_TINY_CONFIG: Dict[str, object] = {
     "num_experts_per_tok": 8,
     "num_hidden_layers": 24,
     "num_key_value_heads": 16,
-    "num_nextn_predict_layers": 0,
+    "num_nextn_predict_layers": 1,
     "num_shared_experts": 1,
     "output_dropout": 0.0,
     "output_router_logits": False,
@@ -150,7 +150,7 @@ def build_ling_model(args) -> nn.Module:
     lora_cfg = LoraConfig(
         r=args.lora_rank,
         lora_alpha=args.lora_alpha,
-        lora_dropout=0.0,
+        lora_dropout=args.lora_dropout,
         bias="none",
         target_modules=ALL_LINEAR_TARGETS,
         task_type="CAUSAL_LM",
@@ -177,7 +177,7 @@ def make_packed_sft_batch(
     return pack_sequences(seqs, device=device)
 
 
-def estimate_active_flops_per_token(num_layers: int, answer_ratio: float) -> float:
+def estimate_active_flops_per_token(num_layers: int, answer_ratio: float, num_mtp_layers: int = 0) -> float:
     """Estimate exact LoRA forward+backward (4N) FLOPs per token for Ling-3.0-tiny."""
     num_mla = num_layers // 4
     num_kda = num_layers - num_mla
@@ -189,8 +189,11 @@ def estimate_active_flops_per_token(num_layers: int, answer_ratio: float) -> flo
         + num_moe * 21.43e6  # 8 routed + 1 shared + router
         + (241.43e6 * answer_ratio)  # lm_head (filtered by -100!)
     )
-    # 4N for LoRA (fwd 2N + bwd dx 2N, no base dW) + ~0.25 GFLOPs/tok KDA/MLA attention
-    return 4.0 * active_params + 0.25e9
+    # 4N for LoRA (fwd 2N + bwd dx 2N, no base dW) + ~0.25 GFLOPs/tok KDA/MLA attention.
+    # Published Ling-3.0-tiny-base has num_nextn_predict_layers=1 with mtp_loss_scaling_factor=0:
+    # the MTP decoder layer (eh_proj + MLA + MoE) runs forward only (2N).
+    mtp_flops = num_mtp_layers * (2.0 * (4.72e6 + 7.33e6 + 21.43e6) + 0.04e9)
+    return 4.0 * active_params + 0.25e9 + mtp_flops
 
 
 def run_benchmark(
@@ -202,6 +205,7 @@ def run_benchmark(
     warmup: int,
     iters: int,
     num_layers: int,
+    num_mtp_layers: int = 0,
     profile_components: bool = False,
     ddp: WayTorchLoRADDP | None = None,
 ) -> Tuple[float, float, float]:
@@ -256,7 +260,7 @@ def run_benchmark(
     actual_tokens = int(batch.input_ids.shape[1]) * world_size
     tok_per_sec = actual_tokens / (avg_ms / 1000.0)
     peak_gb = torch.cuda.max_memory_allocated(device) / (1024**3)
-    flops_per_tok = estimate_active_flops_per_token(num_layers, answer_ratio)
+    flops_per_tok = estimate_active_flops_per_token(num_layers, answer_ratio, num_mtp_layers=num_mtp_layers)
     tflops_total = (tok_per_sec * flops_per_tok) / 1e12
     tflops_per_gpu = tflops_total / world_size
     mfu_h100 = 100.0 * tflops_per_gpu / 989.4
@@ -295,6 +299,7 @@ def main():
     parser.add_argument("--extra-layers", type=int, default=0, help="Add N extra layers to test dynamic layer counts")
     parser.add_argument("--lora-rank", type=int, default=16)
     parser.add_argument("--lora-alpha", type=float, default=32.0)
+    parser.add_argument("--lora-dropout", type=float, default=0.0)
     parser.add_argument("--tokens", type=int, default=24576, help="Packed tokens per microbatch")
     parser.add_argument("--seq-len", type=int, default=2048, help="Individual sequence length inside packed batch")
     parser.add_argument("--answer-ratio", type=float, default=0.5, help="Fraction of non-masked SFT tokens (1.0=all)")
@@ -344,7 +349,9 @@ def main():
         print(f"Parameters: total={total/1e9:.2f}B | trainable LoRA={trainable/1e6:.1f}M (r={args.lora_rank})")
 
     optimizer = create_fused_optimizer(model, lr=2e-4)
-    num_layers = int(LING_3_0_TINY_CONFIG["num_hidden_layers"]) + args.extra_layers
+    model_cfg = getattr(model, "config", None)
+    num_layers = int(getattr(model_cfg, "num_hidden_layers", int(LING_3_0_TINY_CONFIG["num_hidden_layers"]) + args.extra_layers))
+    num_mtp_layers = int(getattr(model_cfg, "num_nextn_predict_layers", 0) or 0)
 
     if args.check_zero_sync and world_size == 1:
         print("=== Verifying ZERO CPU-GPU syncs in forward + backward + optimizer.step() ===")
@@ -377,7 +384,8 @@ def main():
                             print(f"\n--- Config: {label} ---")
                         tps, _, _ = run_benchmark(
                             model, optimizer, tok_budget, args.seq_len, args.answer_ratio,
-                            args.warmup, args.iters, num_layers, profile_components=False, ddp=ddp,
+                            args.warmup, args.iters, num_layers, num_mtp_layers=num_mtp_layers,
+                            profile_components=False, ddp=ddp,
                         )
                         if tps > best[0]:
                             best = (tps, label)
@@ -395,7 +403,8 @@ def main():
                     wt_cfg.recompute_moe_down_for_router_grad = True
                 tps, _, _ = run_benchmark(
                     model, optimizer, tok_budget, args.seq_len, args.answer_ratio,
-                    args.warmup, args.iters, num_layers, profile_components=False, ddp=ddp,
+                    args.warmup, args.iters, num_layers, num_mtp_layers=num_mtp_layers,
+                    profile_components=False, ddp=ddp,
                 )
                 best_tps = max(best_tps, tps)
             except torch.cuda.OutOfMemoryError:
@@ -407,7 +416,8 @@ def main():
     else:
         run_benchmark(
             model, optimizer, args.tokens, args.seq_len, args.answer_ratio,
-            args.warmup, args.iters, num_layers, profile_components=args.profile, ddp=ddp,
+            args.warmup, args.iters, num_layers, num_mtp_layers=num_mtp_layers,
+            profile_components=args.profile, ddp=ddp,
         )
 
     if is_main:

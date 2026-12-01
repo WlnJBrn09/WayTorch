@@ -5,16 +5,23 @@ set -euo pipefail
 echo "=== Checking H100 GPU ==="
 nvidia-smi --query-gpu=name,memory.total,compute_cap --format=csv
 
-echo "=== Creating virtual environment ==="
-python3 -m venv .venv_h100
-source .venv_h100/bin/activate
+if [ -z "${VIRTUAL_ENV:-}" ] && [ -z "${CONDA_PREFIX:-}" ]; then
+  echo "=== Creating virtual environment (preserving preinstalled system PyTorch if present) ==="
+  python3 -m venv --system-site-packages .venv_h100
+  source .venv_h100/bin/activate
+fi
 pip install --upgrade pip wheel packaging ninja
 
-echo "=== Installing PyTorch 2.7+ (Hopper sm_90a _grouped_mm) & Triton ==="
-pip install --pre torch --index-url https://download.pytorch.org/whl/cu126
+if python3 -c "import torch; v = tuple(int(x) for x in torch.__version__.split('+')[0].split('.')[:2]); assert v >= (2, 7) and torch.cuda.is_available()" 2>/dev/null; then
+  echo "=== Keeping existing CUDA PyTorch ($(python3 -c 'import torch; print(torch.__version__)')) ==="
+else
+  echo "=== Installing PyTorch >= 2.7 (CUDA 12.8, Hopper sm_90a _grouped_mm) & Triton ==="
+  pip install "torch>=2.7.0" --index-url https://download.pytorch.org/whl/cu128
+fi
 
 echo "=== Installing Ling-3.0-tiny & LoRA dependencies ==="
-pip install -U fla-core transformers peft safetensors einops pytest
+# Pin transformers to 4.57.6: modeling_bailing_moe_v3.py imports is_torch_fx_available, removed in transformers 5.x.
+pip install "transformers==4.57.6" fla-core peft safetensors einops pytest
 
 echo "=== Installing FlashAttention-3 (Hopper native asymmetric 192/128 MLA) & Apple Cut Cross-Entropy ==="
 pip install flash-attn-3 --no-build-isolation 2>/dev/null || \

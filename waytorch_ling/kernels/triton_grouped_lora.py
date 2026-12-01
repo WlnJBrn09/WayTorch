@@ -385,6 +385,132 @@ if HAS_TRITON:
                 mask=m_mask[:, None] & r_mask[None, :],
             )
 
+    @triton.jit
+    def _moe_grouped_mm_2d3d_kernel(
+        A_ptr,
+        B_ptr,
+        Out_ptr,
+        Offs_ptr,
+        stride_am,
+        stride_ak,
+        stride_be,
+        stride_bk,
+        stride_bn,
+        stride_om,
+        K,
+        N,
+        SPLIT_M: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        """Zero-sync Triton 2D x 3D grouped GEMM fallback (`Out[e] = A[e] @ B[e]`)."""
+        pid_e = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        pid_ms = tl.program_id(2)
+
+        start_m = tl.load(Offs_ptr + pid_e - 1, mask=pid_e > 0, other=0)
+        end_m = tl.load(Offs_ptr + pid_e)
+        total_m = end_m - start_m
+        if total_m <= 0:
+            return
+
+        num_tiles = (total_m + BLOCK_M - 1) // BLOCK_M
+        tiles_per_split = (num_tiles + SPLIT_M - 1) // SPLIT_M
+        t_start = pid_ms * tiles_per_split
+        t_end = tl.minimum(t_start + tiles_per_split, num_tiles)
+        if t_start >= t_end:
+            return
+
+        n_offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        n_mask = n_offs < N
+        e_i64 = pid_e.to(tl.int64)
+        b_base = B_ptr + e_i64 * stride_be
+
+        for tile_idx in range(t_start, t_end):
+            m_offs = start_m + tile_idx * BLOCK_M + tl.arange(0, BLOCK_M)
+            m_mask = m_offs < end_m
+            m_i64 = m_offs[:, None].to(tl.int64)
+
+            acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+            for k_start in range(0, K, BLOCK_K):
+                k_offs = k_start + tl.arange(0, BLOCK_K)
+                k_mask = k_offs < K
+                a_tile = tl.load(
+                    A_ptr + m_i64 * stride_am + k_offs[None, :].to(tl.int64) * stride_ak,
+                    mask=m_mask[:, None] & k_mask[None, :],
+                    other=0.0,
+                )
+                b_tile = tl.load(
+                    b_base + k_offs[:, None].to(tl.int64) * stride_bk + n_offs[None, :].to(tl.int64) * stride_bn,
+                    mask=k_mask[:, None] & n_mask[None, :],
+                    other=0.0,
+                )
+                acc += tl.dot(a_tile, b_tile, input_precision="ieee")
+
+            tl.store(
+                Out_ptr + m_i64 * stride_om + n_offs[None, :].to(tl.int64),
+                acc.to(Out_ptr.dtype.element_ty),
+                mask=m_mask[:, None] & n_mask[None, :],
+            )
+
+    @triton.jit
+    def _moe_grouped_mm_2d2d_dw_kernel(
+        A_ptr,
+        B_ptr,
+        Out_ptr,
+        Offs_ptr,
+        stride_ak,
+        stride_am,
+        stride_bk,
+        stride_bn,
+        stride_oe,
+        stride_om,
+        M_out,
+        N_out,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        """Zero-sync Triton 2D^T x 2D grouped weight-gradient GEMM fallback (`Out[e] = A[e]^T @ B[e]`)."""
+        pid_e = tl.program_id(0)
+        pid_m = tl.program_id(1)
+        pid_n = tl.program_id(2)
+
+        start_k = tl.load(Offs_ptr + pid_e - 1, mask=pid_e > 0, other=0)
+        end_k = tl.load(Offs_ptr + pid_e)
+
+        m_offs = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        n_offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        m_mask = m_offs < M_out
+        n_mask = n_offs < N_out
+
+        acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+        total_k = tl.maximum(end_k - start_k, 0)
+        num_k_tiles = (total_k + BLOCK_K - 1) // BLOCK_K
+        for k_tile in range(0, num_k_tiles):
+            k_offs = start_k + k_tile * BLOCK_K + tl.arange(0, BLOCK_K)
+            k_mask = k_offs < end_k
+            k_i64 = k_offs.to(tl.int64)
+            a_tile = tl.load(
+                A_ptr + k_i64[None, :] * stride_ak + m_offs[:, None].to(tl.int64) * stride_am,
+                mask=m_mask[:, None] & k_mask[None, :],
+                other=0.0,
+            )
+            b_tile = tl.load(
+                B_ptr + k_i64[:, None] * stride_bk + n_offs[None, :].to(tl.int64) * stride_bn,
+                mask=k_mask[:, None] & n_mask[None, :],
+                other=0.0,
+            )
+            acc += tl.dot(a_tile, b_tile, input_precision="ieee")
+
+        e_i64 = pid_e.to(tl.int64)
+        tl.store(
+            Out_ptr + e_i64 * stride_oe + m_offs[:, None].to(tl.int64) * stride_om + n_offs[None, :].to(tl.int64),
+            acc.to(Out_ptr.dtype.element_ty),
+            mask=m_mask[:, None] & n_mask[None, :],
+        )
+
 
 def triton_moe_fused_lora_b_swiglu_fwd(
     gu: torch.Tensor,
@@ -544,3 +670,77 @@ def triton_moe_bwd_dgu_to_dhgu(
         BLOCK_R=block_r,
     )
     return d_h_gu
+
+
+def triton_moe_grouped_mm_2d3d(
+    mat_a: torch.Tensor,
+    mat_b: torch.Tensor,
+    offs: torch.Tensor,
+) -> torch.Tensor:
+    """Zero-sync GPU Triton 2D x 3D grouped GEMM fallback for any CUDA GPU or dtype."""
+    M_total, K = mat_a.shape
+    E, _, N = mat_b.shape
+    out = torch.empty((M_total, N), device=mat_a.device, dtype=mat_a.dtype)
+    if M_total == 0 or N == 0:
+        return out
+    offs_i32 = offs if (offs.dtype == torch.int32 and offs.is_contiguous()) else offs.to(torch.int32).contiguous()
+    block_m, block_n, block_k, split_m = 64, 64, 32, 2
+    grid = (E, triton.cdiv(N, block_n), split_m)
+    _moe_grouped_mm_2d3d_kernel[grid](
+        mat_a,
+        mat_b,
+        out,
+        offs_i32,
+        mat_a.stride(0),
+        mat_a.stride(1),
+        mat_b.stride(0),
+        mat_b.stride(1),
+        mat_b.stride(2),
+        out.stride(0),
+        K,
+        N,
+        SPLIT_M=split_m,
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        BLOCK_K=block_k,
+        num_warps=4,
+        num_stages=3,
+    )
+    return out
+
+
+def triton_moe_grouped_mm_2d2d_dw(
+    mat_a: torch.Tensor,
+    mat_b: torch.Tensor,
+    offs: torch.Tensor,
+) -> torch.Tensor:
+    """Zero-sync GPU Triton 2D^T x 2D grouped weight-gradient GEMM fallback with exact empty-expert zeros."""
+    E = offs.shape[0]
+    M_out = mat_a.shape[1]
+    N_out = mat_b.shape[1]
+    out = torch.empty((E, M_out, N_out), device=mat_a.device, dtype=mat_a.dtype)
+    if E == 0 or M_out == 0 or N_out == 0:
+        return out
+    offs_i32 = offs if (offs.dtype == torch.int32 and offs.is_contiguous()) else offs.to(torch.int32).contiguous()
+    block_m, block_n, block_k = 64, 64, 32
+    grid = (E, triton.cdiv(M_out, block_m), triton.cdiv(N_out, block_n))
+    _moe_grouped_mm_2d2d_dw_kernel[grid](
+        mat_a,
+        mat_b,
+        out,
+        offs_i32,
+        mat_a.stride(0),
+        mat_a.stride(1),
+        mat_b.stride(0),
+        mat_b.stride(1),
+        out.stride(0),
+        out.stride(1),
+        M_out,
+        N_out,
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        BLOCK_K=block_k,
+        num_warps=4,
+        num_stages=3,
+    )
+    return out

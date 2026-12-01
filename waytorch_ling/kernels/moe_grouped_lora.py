@@ -21,6 +21,8 @@ from .triton_grouped_lora import (
     triton_moe_bwd_dgu_to_dhgu,
     triton_moe_fused_lora_add_inplace,
     triton_moe_fused_lora_b_swiglu_fwd,
+    triton_moe_grouped_mm_2d2d_dw,
+    triton_moe_grouped_mm_2d3d,
     triton_moe_skinny_n_grouped_mm,
 )
 
@@ -206,6 +208,99 @@ if HAS_TRITON:
         mid = silu_g * u_tot_raw
         tl.store(MidOut_ptr + row * stride_mid + cols, mid, mask=mask)
 
+    @triton.jit
+    def _seeded_dropout_kernel(
+        X_ptr,
+        Out_ptr,
+        n_elements,
+        p,
+        inv_keep,
+        seed,
+        BLOCK_SIZE: tl.constexpr,
+    ):
+        """Stateless Philox dropout so forward and backward share bit-identical masks with zero saved memory."""
+        pid = tl.program_id(0).to(tl.int64)
+        offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        mask = offs < n_elements
+        x = tl.load(X_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        rand_val = tl.rand(seed, offs.to(tl.uint32))
+        keep = rand_val >= p
+        out = tl.where(keep, x * inv_keep, 0.0).to(Out_ptr.dtype.element_ty)
+        tl.store(Out_ptr + offs, out, mask=mask)
+
+
+def _sample_dropout_seed() -> int:
+    """Sample a 31-bit seed from PyTorch's CPU RNG (deterministic under torch.manual_seed, zero GPU sync)."""
+    return int(torch.randint(0, (1 << 31) - 1, (), dtype=torch.int64).item())
+
+
+def _seeded_dropout(
+    x: torch.Tensor,
+    p: float,
+    seed: int,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Apply deterministic inverted dropout with probability `p` using `seed` (zero saved mask memory)."""
+    if p <= 0.0:
+        if out is not None and out is not x:
+            out.copy_(x)
+            return out
+        return x
+    if p >= 1.0:
+        if out is not None:
+            out.zero_()
+            return out
+        return torch.zeros_like(x)
+
+    inv_keep = 1.0 / (1.0 - p)
+    if HAS_TRITON and x.is_cuda:
+        x_c = x.contiguous()
+        n_elements = x_c.numel()
+        if out is not None and out.is_contiguous() and out.shape == x_c.shape and out.dtype == x_c.dtype:
+            y = out
+        else:
+            y = torch.empty_like(x_c)
+        if n_elements > 0:
+            grid = (triton.cdiv(n_elements, 1024),)
+            _seeded_dropout_kernel[grid](
+                x_c,
+                y,
+                n_elements,
+                float(p),
+                float(inv_keep),
+                int(seed),
+                BLOCK_SIZE=1024,
+                num_warps=4,
+            )
+        if out is not None and y is not out:
+            out.copy_(y)
+            return out
+        return y
+
+    gen = torch.Generator(device=x.device)
+    gen.manual_seed(int(seed))
+    keep = torch.rand(x.shape, device=x.device, dtype=torch.float32, generator=gen) >= p
+    res = (x.float() * keep.to(torch.float32) * inv_keep).to(x.dtype)
+    if out is not None:
+        out.copy_(res)
+        return out
+    return res
+
+
+def _get_grouped_mm_op():
+    """Resolve PyTorch's native grouped GEMM op across PyTorch 2.7/2.8/2.9+."""
+    fn = getattr(torch, "_grouped_mm", None)
+    if fn is not None:
+        return fn
+    fn = getattr(F, "grouped_mm", None)
+    if fn is not None:
+        return fn
+    aten = getattr(getattr(torch, "ops", None), "aten", None)
+    fn = getattr(aten, "_grouped_mm", None) if aten is not None else None
+    if fn is not None:
+        return getattr(fn, "default", fn)
+    return None
+
 
 def _next_power_of_2(n: int) -> int:
     p = 1
@@ -237,8 +332,9 @@ def _grouped_mm_2d3d(
     offs: torch.Tensor,  # [E] int32 cumulative end offsets
     use_grouped_mm: bool = True,
 ) -> torch.Tensor:
-    """2D x 3D grouped GEMM dispatching to Hopper CUTLASS `torch._grouped_mm` with zero-copy alignment check."""
-    if use_grouped_mm and hasattr(torch, "_grouped_mm") and mat_a.is_cuda and mat_a.dtype == torch.bfloat16:
+    """2D x 3D grouped GEMM dispatching to Hopper CUTLASS grouped_mm, zero-sync Triton, or CPU."""
+    grouped_mm_op = _get_grouped_mm_op() if use_grouped_mm else None
+    if grouped_mm_op is not None and mat_a.is_cuda and mat_a.dtype == torch.bfloat16:
         N = mat_b.shape[2]
         a_in, pad_k = _ensure_tma_row_major(mat_a)
         b_in = mat_b
@@ -247,16 +343,19 @@ def _grouped_mm_2d3d(
         if (N & 7) != 0:
             pad_n = 8 - (N & 7)
             b_in = F.pad(b_in.contiguous(), (0, pad_n))
-            out = torch._grouped_mm(a_in, b_in, offs=offs)
+            out = grouped_mm_op(a_in, b_in, offs=offs)
             return out[:, :N].contiguous()
         s0, s1, s2 = b_in.stride()
         valid_rm = (s2 == 1) and ((s1 & 7) == 0) and ((s0 & 7) == 0) and ((b_in.data_ptr() & 15) == 0)
         valid_cm = (s1 == 1) and ((s2 & 7) == 0) and ((s0 & 7) == 0) and ((b_in.data_ptr() & 15) == 0)
         if not (valid_rm or valid_cm):
             b_in = b_in.contiguous()
-        return torch._grouped_mm(a_in, b_in, offs=offs)
+        return grouped_mm_op(a_in, b_in, offs=offs)
 
-    # Pure PyTorch fallback (CPU / non-Hopper / FP32 tests)
+    if HAS_TRITON and mat_a.is_cuda:
+        return triton_moe_grouped_mm_2d3d(mat_a, mat_b, offs)
+
+    # Pure PyTorch CPU fallback (offs is already on host memory; zero GPU sync)
     M_total = mat_a.shape[0]
     N = mat_b.shape[2]
     out = torch.empty((M_total, N), device=mat_a.device, dtype=mat_a.dtype)
@@ -276,22 +375,26 @@ def _grouped_mm_2d2d_dw(
     counts: torch.Tensor,  # [E] int32/int64 token counts per expert
     use_grouped_mm: bool = True,
 ) -> torch.Tensor:
-    """2D^T x 2D grouped weight-gradient GEMM with zero-copy strided slices and empty-expert zero-masking."""
+    """2D^T x 2D grouped weight-gradient GEMM with zero-sync Triton fallback and empty-expert zero-masking."""
     E = offs.shape[0]
     M_out = mat_a.shape[1]
     N_out = mat_b.shape[1]
 
-    if use_grouped_mm and hasattr(torch, "_grouped_mm") and mat_a.is_cuda and mat_a.dtype == torch.bfloat16:
+    grouped_mm_op = _get_grouped_mm_op() if use_grouped_mm else None
+    if grouped_mm_op is not None and mat_a.is_cuda and mat_a.dtype == torch.bfloat16:
         a_in, pad_m = _ensure_tma_row_major(mat_a)
         b_in, pad_n = _ensure_tma_row_major(mat_b)
-        out = torch._grouped_mm(a_in.t(), b_in, offs=offs)
+        out = grouped_mm_op(a_in.t(), b_in, offs=offs)
         if pad_m > 0 or pad_n > 0:
             out = out[:, :M_out, :N_out].contiguous()
         empty_mask = (counts == 0).view(E, 1, 1)
         out = torch.where(empty_mask, torch.zeros_like(out), out)
         return out
 
-    # Pure PyTorch fallback
+    if HAS_TRITON and mat_a.is_cuda:
+        return triton_moe_grouped_mm_2d2d_dw(mat_a, mat_b, offs)
+
+    # Pure PyTorch CPU fallback
     out = torch.zeros((E, M_out, N_out), device=mat_a.device, dtype=mat_a.dtype)
     offs_list = offs.tolist()
     prev = 0
@@ -538,6 +641,10 @@ class _WayTorchGroupedMoELoRAFn(torch.autograd.Function):
         scale_gate: float,
         scale_up: float,
         scale_down: float,
+        dropout_gate: float,
+        dropout_up: float,
+        dropout_down: float,
+        training: bool,
         use_grouped_mm: bool,
         use_fused_epilogue: bool,
         use_triton_skinny: bool,
@@ -547,6 +654,13 @@ class _WayTorchGroupedMoELoRAFn(torch.autograd.Function):
         top_k = topk_idx.shape[1]
         E = W_gate_up.shape[0]
         I = W_down.shape[2]
+
+        p_gate = float(dropout_gate) if training else 0.0
+        p_up = float(dropout_up) if training else 0.0
+        p_down = float(dropout_down) if training else 0.0
+        seed_gate = 0
+        seed_up = 0
+        seed_down = 0
 
         # Zero-sync GPU sort & expert offset computation
         flat_topk = topk_idx.reshape(-1)
@@ -564,7 +678,26 @@ class _WayTorchGroupedMoELoRAFn(torch.autograd.Function):
         h_gu = None
         if A_gate_up is not None and B_gate is not None and B_up is not None:
             r_gu = B_gate.shape[2]
-            h_gu = _skinny_grouped_mm(x_perm, A_gate_up, offs, True, use_triton_skinny, use_grouped_mm)
+            if p_gate > 0.0 or p_up > 0.0:
+                if p_gate > 0.0:
+                    seed_gate = _sample_dropout_seed()
+                    x_perm_gate = _seeded_dropout(x_perm, p_gate, seed_gate)
+                else:
+                    x_perm_gate = x_perm
+                if p_up > 0.0:
+                    seed_up = _sample_dropout_seed()
+                    x_perm_up = _seeded_dropout(x_perm, p_up, seed_up)
+                else:
+                    x_perm_up = x_perm
+                h_g = _skinny_grouped_mm(
+                    x_perm_gate, A_gate_up[:, :r_gu, :], offs, True, use_triton_skinny, use_grouped_mm
+                )
+                h_u = _skinny_grouped_mm(
+                    x_perm_up, A_gate_up[:, r_gu:, :], offs, True, use_triton_skinny, use_grouped_mm
+                )
+                h_gu = torch.cat([h_g, h_u], dim=-1)
+            else:
+                h_gu = _skinny_grouped_mm(x_perm, A_gate_up, offs, True, use_triton_skinny, use_grouped_mm)
 
             if use_fused_epilogue and HAS_TRITON and gu.is_cuda and gu.dtype == torch.bfloat16 and r_gu <= 64:
                 mid = triton_moe_fused_lora_b_swiglu_fwd(
@@ -592,7 +725,12 @@ class _WayTorchGroupedMoELoRAFn(torch.autograd.Function):
         h_down = None
         if A_down is not None and B_down is not None:
             r_down = B_down.shape[2]
-            h_down = _skinny_grouped_mm(mid, A_down, offs, True, use_triton_skinny, use_grouped_mm)
+            if p_down > 0.0:
+                seed_down = _sample_dropout_seed()
+                mid_for_lora = _seeded_dropout(mid, p_down, seed_down)
+            else:
+                mid_for_lora = mid
+            h_down = _skinny_grouped_mm(mid_for_lora, A_down, offs, True, use_triton_skinny, use_grouped_mm)
             if use_fused_epilogue and HAS_TRITON and out_perm.is_cuda and out_perm.dtype == torch.bfloat16 and r_down <= 64:
                 triton_moe_fused_lora_add_inplace(
                     out_perm,
@@ -637,6 +775,12 @@ class _WayTorchGroupedMoELoRAFn(torch.autograd.Function):
         ctx.scale_gate = scale_gate
         ctx.scale_up = scale_up
         ctx.scale_down = scale_down
+        ctx.p_gate = p_gate
+        ctx.p_up = p_up
+        ctx.p_down = p_down
+        ctx.seed_gate = seed_gate
+        ctx.seed_up = seed_up
+        ctx.seed_down = seed_down
         ctx.use_grouped_mm = use_grouped_mm
         ctx.use_fused_epilogue = use_fused_epilogue
         ctx.use_triton_skinny = use_triton_skinny
@@ -715,11 +859,22 @@ class _WayTorchGroupedMoELoRAFn(torch.autograd.Function):
                 if ctx.scale_down != 1.0:
                     d_B_down.mul_(ctx.scale_down)
 
-            if ctx.needs_input_grad[10] or ctx.needs_input_grad[0] or ctx.needs_input_grad[7] or ctx.needs_input_grad[8] or ctx.needs_input_grad[9]:
+            if (
+                ctx.needs_input_grad[10]
+                or ctx.needs_input_grad[0]
+                or ctx.needs_input_grad[5]
+                or ctx.needs_input_grad[7]
+                or ctx.needs_input_grad[8]
+                or ctx.needs_input_grad[9]
+            ):
                 d_h_down = _skinny_grouped_mm(
                     d_out_perm, B_down, offs, False, use_skinny, use_gmm, scale=ctx.scale_down
                 )
-                if use_epi and HAS_TRITON and d_mid.is_cuda and d_mid.dtype == torch.bfloat16 and A_down.shape[1] <= 64:
+                if ctx.p_down > 0.0:
+                    d_mid_lora = _grouped_mm_2d3d(d_h_down, A_down, offs, use_gmm)
+                    _seeded_dropout(d_mid_lora, ctx.p_down, ctx.seed_down, out=d_mid_lora)
+                    d_mid.add_(d_mid_lora)
+                elif use_epi and HAS_TRITON and d_mid.is_cuda and d_mid.dtype == torch.bfloat16 and A_down.shape[1] <= 64:
                     triton_moe_fused_lora_add_inplace(
                         d_mid, d_h_down, A_down, offs, scale=1.0, w_transposed=False
                     )
@@ -737,7 +892,12 @@ class _WayTorchGroupedMoELoRAFn(torch.autograd.Function):
             d_W_down = _grouped_mm_2d2d_dw(d_out_perm, mid_recomputed, offs, counts, use_gmm)
 
         if A_down is not None and ctx.needs_input_grad[10] and d_h_down is not None:
-            d_A_down = _grouped_mm_2d2d_dw(d_h_down, mid_recomputed, offs, counts, use_gmm)
+            mid_for_lora = (
+                _seeded_dropout(mid_recomputed, ctx.p_down, ctx.seed_down)
+                if ctx.p_down > 0.0
+                else mid_recomputed
+            )
+            d_A_down = _grouped_mm_2d2d_dw(d_h_down, mid_for_lora, offs, counts, use_gmm)
 
         # 4) Gate+Up proj backward (zero-copy strided slices dg/du/h_g/h_u + in-place Triton LoRA dx add!)
         d_x_perm = _grouped_mm_2d3d(d_gu, W_gate_up, offs, use_gmm) if ctx.needs_input_grad[0] else None
@@ -781,16 +941,39 @@ class _WayTorchGroupedMoELoRAFn(torch.autograd.Function):
                     d_hu = _skinny_grouped_mm(du, B_up, offs, False, use_skinny, use_gmm, scale=ctx.scale_up)
                     d_h_gu = torch.cat([d_hg, d_hu], dim=-1)
 
-                if ctx.needs_input_grad[7]:
-                    d_A_gate_up = _grouped_mm_2d2d_dw(d_h_gu, x_perm, offs, counts, use_gmm)
-
-                if ctx.needs_input_grad[0] and d_x_perm is not None:
-                    if use_epi and HAS_TRITON and d_x_perm.is_cuda and d_x_perm.dtype == torch.bfloat16 and A_gate_up.shape[1] <= 64:
-                        triton_moe_fused_lora_add_inplace(
-                            d_x_perm, d_h_gu, A_gate_up, offs, scale=1.0, w_transposed=False
+                if ctx.p_gate > 0.0 or ctx.p_up > 0.0:
+                    d_hg_s = d_h_gu[:, :r_gu]
+                    d_hu_s = d_h_gu[:, r_gu:]
+                    if ctx.needs_input_grad[7]:
+                        x_perm_gate = (
+                            _seeded_dropout(x_perm, ctx.p_gate, ctx.seed_gate) if ctx.p_gate > 0.0 else x_perm
                         )
-                    else:
-                        d_x_perm.add_(_grouped_mm_2d3d(d_h_gu, A_gate_up, offs, use_gmm))
+                        x_perm_up = _seeded_dropout(x_perm, ctx.p_up, ctx.seed_up) if ctx.p_up > 0.0 else x_perm
+                        d_A_gate = _grouped_mm_2d2d_dw(d_hg_s, x_perm_gate, offs, counts, use_gmm)
+                        d_A_up = _grouped_mm_2d2d_dw(d_hu_s, x_perm_up, offs, counts, use_gmm)
+                        d_A_gate_up = torch.cat([d_A_gate, d_A_up], dim=1)
+
+                    if ctx.needs_input_grad[0] and d_x_perm is not None:
+                        dx_g = _grouped_mm_2d3d(d_hg_s, A_gate_up[:, :r_gu, :], offs, use_gmm)
+                        if ctx.p_gate > 0.0:
+                            _seeded_dropout(dx_g, ctx.p_gate, ctx.seed_gate, out=dx_g)
+                        d_x_perm.add_(dx_g)
+
+                        dx_u = _grouped_mm_2d3d(d_hu_s, A_gate_up[:, r_gu:, :], offs, use_gmm)
+                        if ctx.p_up > 0.0:
+                            _seeded_dropout(dx_u, ctx.p_up, ctx.seed_up, out=dx_u)
+                        d_x_perm.add_(dx_u)
+                else:
+                    if ctx.needs_input_grad[7]:
+                        d_A_gate_up = _grouped_mm_2d2d_dw(d_h_gu, x_perm, offs, counts, use_gmm)
+
+                    if ctx.needs_input_grad[0] and d_x_perm is not None:
+                        if use_epi and HAS_TRITON and d_x_perm.is_cuda and d_x_perm.dtype == torch.bfloat16 and A_gate_up.shape[1] <= 64:
+                            triton_moe_fused_lora_add_inplace(
+                                d_x_perm, d_h_gu, A_gate_up, offs, scale=1.0, w_transposed=False
+                            )
+                        else:
+                            d_x_perm.add_(_grouped_mm_2d3d(d_h_gu, A_gate_up, offs, use_gmm))
 
         # 5) Deterministic zero-atomic gather-sum back to [T, H]
         d_x = moe_permute_gather_bwd(d_x_perm, inv_idx) if d_x_perm is not None else None
@@ -808,6 +991,10 @@ class _WayTorchGroupedMoELoRAFn(torch.autograd.Function):
             d_B_up,
             d_A_down,
             d_B_down,
+            None,
+            None,
+            None,
+            None,
             None,
             None,
             None,
@@ -833,6 +1020,10 @@ def grouped_moe_lora_forward(
     scale_gate: float = 1.0,
     scale_up: float = 1.0,
     scale_down: float = 1.0,
+    dropout_gate: float = 0.0,
+    dropout_up: float = 0.0,
+    dropout_down: float = 0.0,
+    training: bool = True,
     use_grouped_mm: bool = True,
     use_fused_epilogue: bool = True,
     use_triton_skinny: bool = True,
@@ -856,6 +1047,10 @@ def grouped_moe_lora_forward(
         float(scale_gate),
         float(scale_up),
         float(scale_down),
+        float(dropout_gate),
+        float(dropout_up),
+        float(dropout_down),
+        bool(training),
         bool(use_grouped_mm),
         bool(use_fused_epilogue),
         bool(use_triton_skinny),
