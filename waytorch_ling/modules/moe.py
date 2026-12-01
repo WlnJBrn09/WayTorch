@@ -8,7 +8,7 @@ import torch
 import torch.nn as nn
 
 from ..context import WayTorchConfig
-from ..kernels.lora_linear import ExtractedLinearLoRA, extract_linear_and_lora
+from ..kernels.lora_linear import ExtractedLinearLoRA, cast_lora, extract_linear_and_lora
 from ..kernels.moe_grouped_lora import grouped_moe_lora_forward
 from ..kernels.router import WayTorchBailingGate
 from .mlp import WayTorchDenseMLP
@@ -222,11 +222,11 @@ class WayTorchSparseMoeBlock(nn.Module):
             shared_out=shared_out,
             W_gate_up=self.W_gate_up,
             W_down=self.W_down,
-            A_gate_up=self.A_gate_up,
-            B_gate=self.B_gate,
-            B_up=self.B_up,
-            A_down=self.A_down,
-            B_down=self.B_down,
+            A_gate_up=cast_lora(self.A_gate_up, x_2d.dtype),
+            B_gate=cast_lora(self.B_gate, x_2d.dtype),
+            B_up=cast_lora(self.B_up, x_2d.dtype),
+            A_down=cast_lora(self.A_down, x_2d.dtype),
+            B_down=cast_lora(self.B_down, x_2d.dtype),
             scale_gate=self.scale_gate,
             scale_up=self.scale_up,
             scale_down=self.scale_down,

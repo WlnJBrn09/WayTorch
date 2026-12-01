@@ -251,6 +251,15 @@ def _triton_batched_lora_bwd_dh(
     )
 
 
+def cast_lora(t: Optional[torch.Tensor], dtype: torch.dtype) -> Optional[torch.Tensor]:
+    """Cast an FP32 master LoRA weight to the activation dtype; autograd casts its grad back to FP32.
+
+    PEFT keeps LoRA weights in FP32 when the base layer is BF16, but the fused GEMMs require
+    matching operand dtypes.
+    """
+    return t if t is None or t.dtype == dtype else t.to(dtype)
+
+
 @dataclass
 class ExtractedLinearLoRA:
     """Normalized representation extracted from an nn.Linear or PEFT LoraLayer."""
@@ -451,17 +460,19 @@ class FastLoRALinear(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if self.dropout_p > 0.0 and self.training and self.lora_A is not None:
+        lora_A = cast_lora(self.lora_A, x.dtype)
+        lora_B = cast_lora(self.lora_B, x.dtype)
+        if self.dropout_p > 0.0 and self.training and lora_A is not None:
             # Exact dropout backward via standard autograd on tiny LoRA branch + frozen base
             y = F.linear(x, self.weight, self.bias)
             x_drop = F.dropout(x, p=self.dropout_p, training=True)
-            return y + F.linear(F.linear(x_drop, self.lora_A), self.lora_B) * self.scaling
+            return y + F.linear(F.linear(x_drop, lora_A), lora_B) * self.scaling
         return _FastLoRALinearFn.apply(
             x,
             self.weight,
             self.bias,
-            self.lora_A,
-            self.lora_B,
+            lora_A,
+            lora_B,
             self.scaling,
             0.0,
             self.training,
@@ -733,7 +744,9 @@ class FusedMultiLoRALinear(nn.Module):
         return cls(names, extracted, use_fused_multi_lora_b=use_fused_multi_lora_b)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if self.has_dropout and self.training and self.A_fused is not None:
+        A_fused = cast_lora(self.A_fused, x.dtype)
+        B_params = [cast_lora(b, x.dtype) for b in self.B_params]
+        if self.has_dropout and self.training and A_fused is not None:
             # Rare dropout > 0 path: run exact per-projection dropout while keeping base fused
             y = F.linear(x, self.W_fused, self.bias_fused)
             out_cursor = 0
@@ -744,8 +757,8 @@ class FusedMultiLoRALinear(nn.Module):
                     r_off, rank, b_idx, b_sub, _ = meta
                     spec = self.b_specs[b_idx]
                     scaling = spec[5]
-                    A_p = self.A_fused[r_off : r_off + rank]
-                    B_p = self.B_params[b_idx][b_sub] if spec[0] else self.B_params[b_idx]
+                    A_p = A_fused[r_off : r_off + rank]
+                    B_p = B_params[b_idx][b_sub] if spec[0] else B_params[b_idx]
                     x_d = F.dropout(x, p=dp, training=True) if dp > 0.0 else x
                     y_slice = y_slice + F.linear(F.linear(x_d, A_p), B_p) * scaling
                 outs.append(y_slice)
@@ -756,10 +769,10 @@ class FusedMultiLoRALinear(nn.Module):
             x,
             self.W_fused,
             self.bias_fused,
-            self.A_fused,
+            A_fused,
             self.b_specs,
             self.use_fused_multi_lora_b,
-            *list(self.B_params),
+            *B_params,
         )
 
     def export_peft_weights(self, parent_prefix: str) -> Dict[str, torch.Tensor]:

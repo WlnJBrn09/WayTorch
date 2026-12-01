@@ -24,7 +24,7 @@ import torch.nn as nn
 
 from .context import WayTorchConfig
 from .kernels.fused_ce import fused_causal_lm_cross_entropy
-from .kernels.lora_linear import FastLoRALinear, extract_linear_and_lora
+from .kernels.lora_linear import FastLoRALinear, cast_lora, extract_linear_and_lora
 from .kernels.rmsnorm import WayTorchRMSNorm
 from .modules.decoder_layer import WayTorchDecoderLayer
 from .modules.kda import WayTorchKimiDeltaAttention
@@ -197,8 +197,8 @@ def _patch_causal_lm_forward(causal_lm: nn.Module, wt_config: WayTorchConfig) ->
             labels=labels,
             lm_head_weight=ext.weight,
             lm_head_bias=ext.bias,
-            lora_A=ext.lora_A,
-            lora_B=ext.lora_B,
+            lora_A=cast_lora(ext.lora_A, hidden_states.dtype),
+            lora_B=cast_lora(ext.lora_B, hidden_states.dtype),
             scaling=ext.scaling,
             ignore_index=-100,
             chunk_size=wt_config.ce_chunk_size,
