@@ -338,6 +338,43 @@ class TestWayTorchGPUParity(unittest.TestCase):
         out3 = wt_model(torch.randn(1, 16, 64, device=DEVICE, dtype=DTYPE))
         self.assertEqual(out3.shape, (1, 16, 64))
 
+    def test_fp32_peft_lora_with_bf16_activations(self):
+        # Real PEFT keeps LoRA weights in FP32 when the base layer is BF16 (issue #3).
+        def make_lora_fp32(m: nn.Module) -> nn.Module:
+            for name, p in m.named_parameters():
+                if "lora_" in name:
+                    p.data = p.data.float()
+            return m
+
+        ref_root = nn.ModuleList([_MockBailingSparseMoeBlock(hidden_size=64, moe_intermediate=32, num_experts=16, top_k=4, r=8)])
+        fp32_root = make_lora_fp32(copy.deepcopy(ref_root))
+        self.assertEqual(patch_ling_model(ref_root, WayTorchConfig()).moe_blocks_patched, 1)
+        self.assertEqual(patch_ling_model(fp32_root, WayTorchConfig()).moe_blocks_patched, 1)
+        ref_moe, fp32_moe = ref_root[0], fp32_root[0]
+
+        ref_lin = _MockPEFTLinear(nn.Linear(64, 96, bias=False, device=DEVICE, dtype=DTYPE))
+        fast_ref = FastLoRALinear.from_module(ref_lin)
+        fast_fp32 = FastLoRALinear.from_module(make_lora_fp32(copy.deepcopy(ref_lin)))
+
+        for training in (False, True):
+            for ref, mod in ((ref_moe, fp32_moe), (fast_ref, fast_fp32)):
+                ref.train(training)
+                mod.train(training)
+                x = torch.randn(1, 32, 64, device=DEVICE, dtype=DTYPE)
+                y_ref = ref(x)
+                y = mod(x)
+                y_ref, y = (y_ref[0], y[0]) if isinstance(y, tuple) else (y_ref, y)
+                self.assertEqual(y.dtype, DTYPE)
+                torch.testing.assert_close(y, y_ref, atol=ATOL, rtol=RTOL)
+                (y * torch.randn_like(y)).sum().backward()
+                lora_params = [p for p in mod.parameters() if p.requires_grad]
+                self.assertTrue(lora_params)
+                for p in lora_params:
+                    self.assertEqual(p.dtype, torch.float32)
+                    self.assertIsNotNone(p.grad)
+                    self.assertEqual(p.grad.dtype, torch.float32)
+                mod.zero_grad(set_to_none=True)
+
     def test_add_rmsnorm_parity(self):
         x = torch.randn(32, 1536, device=DEVICE, dtype=DTYPE, requires_grad=True)
         res = torch.randn(32, 1536, device=DEVICE, dtype=DTYPE, requires_grad=True)
