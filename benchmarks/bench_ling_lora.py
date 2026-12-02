@@ -299,7 +299,7 @@ def main():
     parser.add_argument("--extra-layers", type=int, default=0, help="Add N extra layers to test dynamic layer counts")
     parser.add_argument("--lora-rank", type=int, default=16)
     parser.add_argument("--lora-alpha", type=float, default=32.0)
-    parser.add_argument("--lora-dropout", type=float, default=0.0)
+    parser.add_argument("--lora-dropout", type=float, default=0.05, help="PEFT lora_dropout (exercises the fused dropout kernels)")
     parser.add_argument("--tokens", type=int, default=24576, help="Packed tokens per microbatch")
     parser.add_argument("--seq-len", type=int, default=2048, help="Individual sequence length inside packed batch")
     parser.add_argument("--answer-ratio", type=float, default=0.5, help="Fraction of non-masked SFT tokens (1.0=all)")
@@ -307,6 +307,7 @@ def main():
     parser.add_argument("--no-triton-skinny", action="store_true", help="A/B toggle: use CUTLASS instead of Triton skinny-N")
     parser.add_argument("--no-overlap-shared", action="store_true", help="A/B toggle: disable shared expert side stream")
     parser.add_argument("--no-cce", action="store_true", help="A/B toggle: force Triton chunked CE even if CCE installed")
+    parser.add_argument("--kda-recompute", action="store_true", help="A/B toggle: recompute chunk_kda intermediates in backward (less memory)")
     parser.add_argument("--sweep", action="store_true", help="Sweep 8K, 16K, 24K, 32K microbatch sizes")
     parser.add_argument("--autotune", action="store_true", help="Auto-tune H100 knobs (skinny/overlap/CCE/batch) for max tok/s")
     parser.add_argument("--check-zero-sync", action="store_true", help="Verify zero CPU-GPU syncs during a full training step")
@@ -337,6 +338,7 @@ def main():
         use_triton_skinny_grouped_mm=not args.no_triton_skinny,
         overlap_shared_expert=not args.no_overlap_shared,
         use_cce_if_available=not args.no_cce,
+        kda_disable_recompute=not args.kda_recompute,
     )
     stats = patch_ling_model(model, wt_cfg)
     ddp = WayTorchLoRADDP(model) if world_size > 1 else None

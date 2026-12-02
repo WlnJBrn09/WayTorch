@@ -59,6 +59,12 @@ ATOL = 2e-2 if DTYPE == torch.bfloat16 else 1e-5
 RTOL = 2e-2 if DTYPE == torch.bfloat16 else 1e-4
 
 
+def _dropout_ref(x: torch.Tensor, p: float, seed: int) -> torch.Tensor:
+    """Differentiable reference for WayTorch's seeded dropout (the raw Triton kernel has no autograd)."""
+    keep_scale = _seeded_dropout(torch.ones(x.shape, device=x.device, dtype=torch.float32), p, seed)
+    return (x.float() * keep_scale).to(x.dtype)
+
+
 class _MockPEFTLinear(nn.Module):
     """Minimal PEFT LoraLayer-compatible wrapper for dependency-free unit testing."""
 
@@ -293,7 +299,8 @@ class TestWayTorchGPUParity(unittest.TestCase):
         dy = torch.randn_like(x_ref)
 
         # 3-step AdamW end-state parity check
-        opt_ref = torch.optim.AdamW([p for p in ref_model.parameters() if p.requires_grad], lr=1e-3)
+        # Same hyperparameters as create_fused_optimizer's defaults (its beta2 is 0.95, not AdamW's 0.999).
+        opt_ref = torch.optim.AdamW([p for p in ref_model.parameters() if p.requires_grad], lr=1e-3, betas=(0.9, 0.95))
         opt_wt = create_fused_optimizer(wt_model, lr=1e-3)
 
         for _ in range(3):
@@ -521,8 +528,6 @@ class TestWayTorchGPUParity(unittest.TestCase):
         torch.testing.assert_close(fused.grad, f_ref.grad, atol=ATOL, rtol=RTOL)
 
     def test_moe_routed_expert_lora_dropout(self):
-        from unittest.mock import patch as mock_patch
-
         class _Wrapper(nn.Module):
             def __init__(self, moe_block: nn.Module):
                 super().__init__()
@@ -561,7 +566,18 @@ class TestWayTorchGPUParity(unittest.TestCase):
         self.assertFalse(torch.allclose(y_tr1, y_tr2))
         self.assertFalse(torch.allclose(y_tr1, y_wt_eval))
 
-        # Exact forward & backward gradient parity under fixed dropout seeds against explicit autograd
+        # Exact forward & backward gradient parity under fixed dropout seeds against explicit autograd.
+        # Unequal gate/up probabilities take the unfused path; equal ones (one PEFT lora_dropout) the fused kernels.
+        for p_gate, p_up, p_down in ((0.3, 0.2, 0.25), (0.25, 0.25, 0.0)):
+            with self.subTest(p_gate=p_gate, p_up=p_up, p_down=p_down):
+                self._check_moe_dropout_parity(wt_moe, x, p_gate, p_up, p_down)
+
+    def _check_moe_dropout_parity(self, wt_moe, x, p_gate, p_up, p_down):
+        from unittest.mock import patch as mock_patch
+
+        from waytorch_ling.kernels.moe_grouped_lora import moe_sort_by_expert
+
+        wt_moe.zero_grad(set_to_none=True)
         x_wt = x.detach().clone().requires_grad_(True)
         x_ref = x.detach().clone().requires_grad_(True)
         dy = torch.randn_like(x)
@@ -576,8 +592,11 @@ class TestWayTorchGPUParity(unittest.TestCase):
         A_d_ref = wt_moe.A_down.detach().clone().requires_grad_(True)
         B_d_ref = wt_moe.B_down.detach().clone().requires_grad_(True)
 
-        seeds = [101, 202, 303]
-        with mock_patch("waytorch_ling.kernels.moe_grouped_lora._sample_dropout_seed", side_effect=seeds):
+        # Gate draws from seed_gu, up from seed_gu + 1, down from its own seed.
+        seed_gu, seed_down = 101, 303
+        with mock_patch(
+            "waytorch_ling.kernels.moe_grouped_lora.sample_dropout_seed", side_effect=[seed_gu, seed_down]
+        ):
             y_wt = grouped_moe_lora_forward(
                 x=x_wt.reshape(-1, 64),
                 topk_idx=topk_idx,
@@ -593,22 +612,20 @@ class TestWayTorchGPUParity(unittest.TestCase):
                 scale_gate=wt_moe.scale_gate,
                 scale_up=wt_moe.scale_up,
                 scale_down=wt_moe.scale_down,
-                dropout_gate=0.3,
-                dropout_up=0.2,
-                dropout_down=0.25,
+                dropout_gate=p_gate,
+                dropout_up=p_up,
+                dropout_down=p_down,
                 training=True,
             ).view_as(x_wt)
         (y_wt * dy).sum().backward()
 
         # Reference autograd with identical permuted masks
-        flat_topk = topk_idx.reshape(-1)
-        sorted_idx = torch.argsort(flat_topk.to(torch.int32), stable=False).to(torch.int32)
-        counts = torch.bincount(flat_topk.to(torch.int64), minlength=8)
-        offs = torch.cumsum(counts, dim=0, dtype=torch.int32).tolist()
+        sorted_idx, offs_t = moe_sort_by_expert(topk_idx, 8)
+        offs = offs_t.tolist()
         tok_ids = torch.div(sorted_idx, 2, rounding_mode="floor").long()
         x_perm = x_ref.reshape(-1, 64).index_select(0, tok_ids)
-        x_perm_g = _seeded_dropout(x_perm, 0.3, seeds[0])
-        x_perm_u = _seeded_dropout(x_perm, 0.2, seeds[1])
+        x_perm_g = _dropout_ref(x_perm, p_gate, seed_gu)
+        x_perm_u = _dropout_ref(x_perm, p_up, seed_gu + 1)
         r_gu = B_g_ref.shape[2]
         I = wt_moe.W_down.shape[2]
 
@@ -626,7 +643,7 @@ class TestWayTorchGPUParity(unittest.TestCase):
                 mid_chunks.append(F.silu(g) * u)
             prev = end
         mid_perm = torch.cat(mid_chunks, dim=0)
-        mid_perm_d = _seeded_dropout(mid_perm, 0.25, seeds[2])
+        mid_perm_d = _dropout_ref(mid_perm, p_down, seed_down)
 
         out_chunks = []
         prev = 0
@@ -639,7 +656,7 @@ class TestWayTorchGPUParity(unittest.TestCase):
             prev = end
         out_perm = torch.cat(out_chunks, dim=0)
         inv_idx = torch.empty_like(sorted_idx)
-        inv_idx.scatter_(0, sorted_idx.long(), torch.arange(sorted_idx.numel(), device=DEVICE, dtype=torch.int32))
+        inv_idx.scatter_(0, sorted_idx.long(), torch.arange(sorted_idx.numel(), device=DEVICE, dtype=sorted_idx.dtype))
         gathered = out_perm.index_select(0, inv_idx.long()).view(24, 2, 64)
         y_ref = (gathered.float() * topk_weight_ref.float().unsqueeze(-1)).sum(dim=1).to(DTYPE).view_as(x_ref)
         (y_ref * dy).sum().backward()
@@ -652,6 +669,68 @@ class TestWayTorchGPUParity(unittest.TestCase):
         torch.testing.assert_close(wt_moe.B_up.grad, B_u_ref.grad, atol=ATOL * 2, rtol=RTOL * 2)
         torch.testing.assert_close(wt_moe.A_down.grad, A_d_ref.grad, atol=ATOL * 2, rtol=RTOL * 2)
         torch.testing.assert_close(wt_moe.B_down.grad, B_d_ref.grad, atol=ATOL * 2, rtol=RTOL * 2)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "fused LoRA dropout kernels run on CUDA only")
+    def test_dense_lora_fused_dropout_matches_seeded_masks(self):
+        from unittest.mock import patch as mock_patch
+
+        p, seed, T, K = 0.1, 4242, 300, 64
+        mocks = [_MockPEFTLinear(nn.Linear(K, n, bias=False, device=DEVICE, dtype=DTYPE), lora_dropout=p) for n in (96, 96, 40)]
+        fast = FastLoRALinear.from_module(mocks[2]).train()
+        multi = FusedMultiLoRALinear.from_modules([(f"p{i}", m) for i, m in enumerate(mocks)]).train()
+        self.assertEqual(multi.uniform_lora_dropout, (3, 8, p))
+
+        for mod, srcs in ((fast, mocks[2:]), (multi, mocks)):
+            with self.subTest(module=type(mod).__name__):
+                x = torch.randn(1, T, K, device=DEVICE, dtype=DTYPE, requires_grad=True)
+                with mock_patch("waytorch_ling.kernels.lora_linear.sample_dropout_seed", return_value=seed):
+                    y = mod(x)
+                dy = torch.randn_like(y)
+                (y * dy).sum().backward()
+
+                x_ref = x.detach().clone().requires_grad_(True)
+                A_refs = [m.lora_A["default"].weight.detach().clone().requires_grad_(True) for m in srcs]
+                B_refs = [m.lora_B["default"].weight.detach().clone().requires_grad_(True) for m in srcs]
+                outs = []
+                for j, (m, A, B) in enumerate(zip(srcs, A_refs, B_refs)):
+                    x_d = _dropout_ref(x_ref[0], p, seed + j)
+                    outs.append(m.base_layer(x_ref[0]) + F.linear(F.linear(x_d, A), B) * m.scaling["default"])
+                y_ref = torch.cat(outs, dim=-1).unsqueeze(0)
+                (y_ref * dy).sum().backward()
+
+                torch.testing.assert_close(y, y_ref, atol=ATOL, rtol=RTOL)
+                torch.testing.assert_close(x.grad, x_ref.grad, atol=ATOL, rtol=RTOL)
+                if mod is fast:
+                    dA, dB = [fast.lora_A.grad], [fast.lora_B.grad]
+                else:
+                    dA, dB = [multi.A_fused.grad], [*multi.B_params[0].grad, multi.B_params[1].grad]
+                torch.testing.assert_close(torch.cat(dA), torch.cat([A.grad for A in A_refs]), atol=ATOL, rtol=RTOL)
+                for got, B in zip(dB, B_refs):
+                    torch.testing.assert_close(got, B.grad, atol=ATOL, rtol=RTOL)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_lora_dropout_train_step_has_no_host_sync(self):
+        root = nn.ModuleList(
+            [_MockBailingSparseMoeBlock(hidden_size=64, moe_intermediate=32, num_experts=16, top_k=4, r=8, lora_dropout=0.05)]
+        )
+        patch_ling_model(root, WayTorchConfig())
+        moe = root[0].train()
+        mocks = [_MockPEFTLinear(nn.Linear(64, n, bias=False, device=DEVICE, dtype=DTYPE), lora_dropout=0.05) for n in (64, 64)]
+        multi = FusedMultiLoRALinear.from_modules([("a", mocks[0]), ("b", mocks[1])]).train()
+        fast = FastLoRALinear.from_module(_MockPEFTLinear(nn.Linear(128, 64, bias=False, device=DEVICE, dtype=DTYPE), lora_dropout=0.05)).train()
+        x = torch.randn(1, 96, 64, device=DEVICE, dtype=DTYPE)
+
+        def step():
+            y = fast(multi(moe(x.clone().requires_grad_(True))[0]))
+            y.float().square().mean().backward()
+
+        step()  # Triton compile + autotune may sync
+        torch.cuda.synchronize()
+        torch.cuda.set_sync_debug_mode("error")
+        try:
+            step()
+        finally:
+            torch.cuda.set_sync_debug_mode("default")
 
     def test_causal_lm_fused_ce_with_zero_scaled_mtp(self):
         from types import SimpleNamespace
@@ -780,17 +859,17 @@ class TestWayTorchGPUParity(unittest.TestCase):
         if DEVICE.type == "cuda":
             # Warm up Triton compilation before enabling strict zero-sync enforcement
             _ = _grouped_mm_2d3d(mat_a, mat_b, offs, use_grouped_mm=False)
-            _ = _grouped_mm_2d2d_dw(mat_c, mat_a, offs, counts, use_grouped_mm=False)
+            _ = _grouped_mm_2d2d_dw(mat_c, mat_a, offs, use_grouped_mm=False)
             torch.cuda.synchronize()
             torch.cuda.set_sync_debug_mode("error")
             try:
                 out_2d3d = _grouped_mm_2d3d(mat_a, mat_b, offs, use_grouped_mm=False)
-                out_dw = _grouped_mm_2d2d_dw(mat_c, mat_a, offs, counts, use_grouped_mm=False)
+                out_dw = _grouped_mm_2d2d_dw(mat_c, mat_a, offs, use_grouped_mm=False)
             finally:
                 torch.cuda.set_sync_debug_mode("default")
         else:
             out_2d3d = _grouped_mm_2d3d(mat_a, mat_b, offs, use_grouped_mm=False)
-            out_dw = _grouped_mm_2d2d_dw(mat_c, mat_a, offs, counts, use_grouped_mm=False)
+            out_dw = _grouped_mm_2d2d_dw(mat_c, mat_a, offs, use_grouped_mm=False)
 
         torch.testing.assert_close(out_2d3d, ref_2d3d, atol=ATOL, rtol=RTOL)
         torch.testing.assert_close(out_dw, ref_dw, atol=ATOL, rtol=RTOL)
@@ -822,7 +901,7 @@ class TestWayTorchGPUParity(unittest.TestCase):
             mock_patch.object(moe_grouped_lora, "_GROUPED_MM_2D2D_HANDLES_EMPTY_GROUPS", False),
             mock_patch.object(moe_grouped_lora, "_get_grouped_mm_op", lambda: _native_grouped_mm_must_not_run),
         ):
-            out = _grouped_mm_2d2d_dw(d_h, mid, offs, counts, use_grouped_mm=True)
+            out = _grouped_mm_2d2d_dw(d_h, mid, offs, use_grouped_mm=True)
 
         torch.testing.assert_close(out.float(), ref, atol=2e-2, rtol=2e-2)
         self.assertEqual(out[[1, 3, 6, 7]].abs().max().item(), 0.0)

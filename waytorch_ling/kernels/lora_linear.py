@@ -26,6 +26,15 @@ try:
 except ImportError:
     HAS_TRITON = False
 
+from .lora_dropout import (
+    lora_dropout_a_dw,
+    lora_dropout_a_fwd,
+    lora_dropout_dx_add_,
+    sample_dropout_seed,
+    supports_fused_lora_dropout,
+)
+from .triton_grouped_lora import AUTOTUNE_CACHE_KWARGS
+
 
 def _next_pow2_ge16(n: int) -> int:
     p = 16
@@ -47,7 +56,7 @@ if HAS_TRITON:
         triton.Config({"BLOCK_T": 64, "BLOCK_D": 128, "SPLIT_T": 4}, num_warps=8, num_stages=3),
     ]
 
-    @triton.autotune(configs=_MULTI_LORA_B_FWD_CONFIGS, key=["out_dim", "R"], restore_value=["Y_ptr"])
+    @triton.autotune(configs=_MULTI_LORA_B_FWD_CONFIGS, key=["out_dim", "R"], restore_value=["Y_ptr"], **AUTOTUNE_CACHE_KWARGS)
     @triton.jit
     def _batched_lora_b_add_inplace_kernel(
         Y_ptr,  # [T, total_out] bf16 (updated in-place)
@@ -114,7 +123,7 @@ if HAS_TRITON:
             y_cur = tl.load(y_ptrs, mask=yd_mask, other=0.0).to(tl.float32)
             tl.store(y_ptrs, (y_cur + scale * delta).to(Y_ptr.dtype.element_ty), mask=yd_mask)
 
-    @triton.autotune(configs=_MULTI_LORA_BWD_DH_CONFIGS, key=["out_dim", "R"])
+    @triton.autotune(configs=_MULTI_LORA_BWD_DH_CONFIGS, key=["out_dim", "R"], **AUTOTUNE_CACHE_KWARGS)
     @triton.jit
     def _batched_lora_bwd_dh_kernel(
         DY_ptr,  # [T, total_out] bf16
@@ -350,34 +359,28 @@ class _FastLoRALinearFn(torch.autograd.Function):
         x_2d = x.reshape(-1, orig_shape[-1])
         y = F.linear(x_2d, weight, bias)
 
-        if lora_A is not None and lora_B is not None:
-            if dropout_p > 0.0 and training:
-                x_drop = F.dropout(x_2d, p=dropout_p, training=True)
+        has_lora = lora_A is not None and lora_B is not None
+        p = float(dropout_p) if (training and has_lora) else 0.0
+        h = None
+        keep_bits = None
+        if has_lora:
+            # With dropout only packed keep bits are saved, never the dropped copy of x.
+            if p > 0.0:
+                h, keep_bits = lora_dropout_a_fwd(x_2d, lora_A, 1, lora_A.shape[0], sample_dropout_seed(), p)
             else:
-                x_drop = x_2d
-            h = torch.mm(x_drop, lora_A.t())
+                h = torch.mm(x_2d, lora_A.t())
             y.addmm_(h, lora_B.t(), beta=1.0, alpha=scaling)
-        else:
-            x_drop = None
-            h = None
 
-        ctx.save_for_backward(
-            x_2d if (weight.requires_grad or (lora_A is not None and dropout_p == 0.0)) else None,
-            x_drop if (lora_A is not None and dropout_p > 0.0 and training) else None,
-            h,
-            weight,
-            lora_A,
-            lora_B,
-        )
+        ctx.save_for_backward(x_2d if (weight.requires_grad or has_lora) else None, h, keep_bits, weight, lora_A, lora_B)
         ctx.orig_shape = orig_shape
         ctx.scaling = scaling
         ctx.has_bias = bias is not None
-        ctx.used_dropout = lora_A is not None and dropout_p > 0.0 and training
+        ctx.p = p
         return y.view(*orig_shape[:-1], weight.shape[0])
 
     @staticmethod
     def backward(ctx, dy: torch.Tensor):
-        x_2d, x_drop_saved, h, weight, lora_A, lora_B = ctx.saved_tensors
+        x_2d, h, keep_bits, weight, lora_A, lora_B = ctx.saved_tensors
         dy_2d = dy.reshape(-1, weight.shape[0]).contiguous()
 
         dx = None
@@ -396,8 +399,8 @@ class _FastLoRALinearFn(torch.autograd.Function):
             dbias = dy_2d.sum(dim=0)
 
         if lora_A is not None and lora_B is not None:
-            x_for_lora = x_drop_saved if ctx.used_dropout else x_2d
             scaling = ctx.scaling
+            rank = lora_A.shape[0]
 
             # Fold `scaling` directly into cuBLAS epilogue (beta=0.0, alpha=scaling) -> zero separate mul_()!
             zero_s = dy_2d.new_zeros(())
@@ -412,10 +415,16 @@ class _FastLoRALinearFn(torch.autograd.Function):
                 torch.addmm(zero_s.expand_as(dB), dy_2d.t(), h, beta=0.0, alpha=scaling, out=dB)
 
             if ctx.needs_input_grad[3]:
-                dA = torch.mm(d_h_scaled.t(), x_for_lora)
+                if ctx.p > 0.0:
+                    dA = lora_dropout_a_dw(d_h_scaled, x_2d, 1, rank, ctx.p, keep_bits)
+                else:
+                    dA = torch.mm(d_h_scaled.t(), x_2d)
 
             if ctx.needs_input_grad[0] and d_h_scaled is not None:
-                dx.addmm_(d_h_scaled, lora_A, beta=1.0, alpha=1.0)
+                if ctx.p > 0.0:
+                    lora_dropout_dx_add_(dx, d_h_scaled, lora_A, 1, rank, ctx.p, keep_bits)
+                else:
+                    dx.addmm_(d_h_scaled, lora_A, beta=1.0, alpha=1.0)
 
         if dx is not None:
             dx = dx.view(ctx.orig_shape)
@@ -462,8 +471,8 @@ class FastLoRALinear(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         lora_A = cast_lora(self.lora_A, x.dtype)
         lora_B = cast_lora(self.lora_B, x.dtype)
-        if self.dropout_p > 0.0 and self.training and lora_A is not None:
-            # Exact dropout backward via standard autograd on tiny LoRA branch + frozen base
+        dropout = self.dropout_p > 0.0 and self.training and lora_A is not None
+        if dropout and not supports_fused_lora_dropout(x, lora_A.shape[0]):
             y = F.linear(x, self.weight, self.bias)
             x_drop = F.dropout(x, p=self.dropout_p, training=True)
             return y + F.linear(F.linear(x_drop, lora_A), lora_B) * self.scaling
@@ -474,7 +483,7 @@ class FastLoRALinear(nn.Module):
             lora_A,
             lora_B,
             self.scaling,
-            0.0,
+            self.dropout_p,
             self.training,
         )
 
@@ -498,6 +507,8 @@ class _FusedMultiLoRAFn(torch.autograd.Function):
       - LoRA dB & d_h_all: Batched `bmm` for equal-width groups + matmuls for singletons
       - LoRA dA: ONE GEMM `dA_fused = d_h_all_scaled.t() @ x`
       - LoRA dx: ONE in-place `dx.addmm_(d_h_all_scaled, A_fused, beta=1.0, alpha=1.0)`
+    With `lora_dropout = (num_proj, rank, p)` the A-side GEMMs are the fused-dropout Triton kernels instead,
+    each projection drawing its own mask from `seed + j` and saving it as packed bits.
     """
 
     @staticmethod
@@ -510,6 +521,7 @@ class _FusedMultiLoRAFn(torch.autograd.Function):
         # Packing spec for B tensors passed as *B_tensors
         b_specs: Tuple[Tuple[bool, int, int, int, int, float, int], ...],
         use_fused_multi_lora_b: bool,
+        lora_dropout: Optional[Tuple[int, int, float]],
         *B_tensors: torch.Tensor,
     ) -> torch.Tensor:
         # Each b_spec entry: (is_batched, group_size, out_offset, out_dim, r_offset, scaling, rank)
@@ -519,8 +531,13 @@ class _FusedMultiLoRAFn(torch.autograd.Function):
 
         y = F.linear(x_2d, W_fused, bias_fused)
 
+        keep_bits = None
         if A_fused is not None and len(B_tensors) > 0:
-            h_all = torch.mm(x_2d, A_fused.t())  # [T, R_total]
+            if lora_dropout is not None:
+                n_proj, rank, p = lora_dropout
+                h_all, keep_bits = lora_dropout_a_fwd(x_2d, A_fused, n_proj, rank, sample_dropout_seed(), p)
+            else:
+                h_all = torch.mm(x_2d, A_fused.t())  # [T, R_total]
             for spec, B_t in zip(b_specs, B_tensors):
                 is_batched, g_size, out_off, out_dim, r_off, scaling, rank = spec
                 if is_batched:
@@ -543,18 +560,19 @@ class _FusedMultiLoRAFn(torch.autograd.Function):
         else:
             h_all = None
 
-        ctx.save_for_backward(x_2d, W_fused, A_fused, h_all, *B_tensors)
+        ctx.save_for_backward(x_2d, W_fused, A_fused, h_all, keep_bits, *B_tensors)
         ctx.orig_shape = orig_shape
         ctx.b_specs = b_specs
         ctx.has_bias = bias_fused is not None
         ctx.use_fused_multi_lora_b = use_fused_multi_lora_b
+        ctx.lora_dropout = lora_dropout
         return y.view(*orig_shape[:-1], W_fused.shape[0])
 
     @staticmethod
     def backward(ctx, dy: torch.Tensor):
         saved = ctx.saved_tensors
-        x_2d, W_fused, A_fused, h_all = saved[0], saved[1], saved[2], saved[3]
-        B_tensors = saved[4:]
+        x_2d, W_fused, A_fused, h_all, keep_bits = saved[:5]
+        B_tensors = saved[5:]
 
         T = x_2d.shape[0]
         dy_2d = dy.reshape(T, W_fused.shape[0]).contiguous()
@@ -573,7 +591,7 @@ class _FusedMultiLoRAFn(torch.autograd.Function):
 
             for idx, (spec, B_t) in enumerate(zip(ctx.b_specs, B_tensors)):
                 is_batched, g_size, out_off, out_dim, r_off, scaling, rank = spec
-                need_dB = ctx.needs_input_grad[6 + idx]
+                need_dB = ctx.needs_input_grad[7 + idx]
                 if is_batched:
                     if need_dB:
                         dy_g = dy_2d[:, out_off : out_off + g_size * out_dim].view(T, g_size, out_dim).transpose(0, 1)
@@ -602,15 +620,22 @@ class _FusedMultiLoRAFn(torch.autograd.Function):
                         dh_slice = d_h_scaled[:, r_off : r_off + rank]
                         torch.addmm(zero_s.expand_as(dh_slice), dy_s, B_t, beta=0.0, alpha=scaling, out=dh_slice)
 
+            drop = ctx.lora_dropout
             if ctx.needs_input_grad[3] and d_h_scaled is not None:
-                dA = torch.mm(d_h_scaled.t(), x_2d)
+                if drop is not None:
+                    dA = lora_dropout_a_dw(d_h_scaled, x_2d, drop[0], drop[1], drop[2], keep_bits)
+                else:
+                    dA = torch.mm(d_h_scaled.t(), x_2d)
 
             if ctx.needs_input_grad[0] and dx is not None and d_h_scaled is not None:
-                dx.addmm_(d_h_scaled, A_fused, beta=1.0, alpha=1.0)
+                if drop is not None:
+                    lora_dropout_dx_add_(dx, d_h_scaled, A_fused, drop[0], drop[1], drop[2], keep_bits)
+                else:
+                    dx.addmm_(d_h_scaled, A_fused, beta=1.0, alpha=1.0)
 
         if dx is not None:
             dx = dx.view(ctx.orig_shape)
-        return (dx, dW, dbias, dA, None, None, *dB_list)
+        return (dx, dW, dbias, dA, None, None, None, *dB_list)
 
 
 class FusedMultiLoRALinear(nn.Module):
@@ -721,6 +746,13 @@ class FusedMultiLoRALinear(nn.Module):
 
             i = j
 
+        # One fused A-side dropout kernel covers every LoRA projection when they share rank and probability.
+        lora_ranks = {meta[1] for meta in self._lora_proj_meta if meta is not None}
+        lora_ps = {p for p, meta in zip(self.dropout_ps, self._lora_proj_meta) if meta is not None}
+        self.uniform_lora_dropout: Optional[Tuple[int, int, float]] = None
+        if self.has_dropout and len(lora_ranks) == 1 and len(lora_ps) == 1:
+            self.uniform_lora_dropout = (len(a_chunks), lora_ranks.pop(), lora_ps.pop())
+
         if a_chunks:
             self.A_fused: Optional[nn.Parameter] = nn.Parameter(
                 torch.cat(a_chunks, dim=0).contiguous(),
@@ -746,8 +778,10 @@ class FusedMultiLoRALinear(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         A_fused = cast_lora(self.A_fused, x.dtype)
         B_params = [cast_lora(b, x.dtype) for b in self.B_params]
-        if self.has_dropout and self.training and A_fused is not None:
-            # Rare dropout > 0 path: run exact per-projection dropout while keeping base fused
+        dropout = self.has_dropout and self.training and A_fused is not None
+        uniform = self.uniform_lora_dropout
+        if dropout and (uniform is None or not supports_fused_lora_dropout(x, uniform[1])):
+            # Mixed ranks/probabilities or no Triton: exact per-projection dropout while keeping base fused
             y = F.linear(x, self.W_fused, self.bias_fused)
             out_cursor = 0
             outs = []
@@ -772,6 +806,7 @@ class FusedMultiLoRALinear(nn.Module):
             A_fused,
             self.b_specs,
             self.use_fused_multi_lora_b,
+            uniform if dropout else None,
             *B_params,
         )
 

@@ -27,6 +27,9 @@ Eliminates ~83 GB/step of intermediate HBM3 traffic and hundreds of under-utiliz
 
 from __future__ import annotations
 
+import inspect
+import os
+
 import torch
 
 try:
@@ -36,6 +39,22 @@ try:
     HAS_TRITON = True
 except ImportError:
     HAS_TRITON = False
+
+
+def _autotune_cache_kwargs() -> dict:
+    """Persist autotune winners on disk (Triton >= 3.3) so each new training process skips re-benchmarking."""
+    if not HAS_TRITON or os.environ.get("TRITON_INTERPRET") == "1":
+        return {}
+    if os.environ.get("WAYTORCH_CACHE_AUTOTUNE", "1") != "1":
+        return {}
+    try:
+        params = inspect.signature(triton.autotune).parameters
+    except (TypeError, ValueError):
+        return {}
+    return {"cache_results": True} if "cache_results" in params else {}
+
+
+AUTOTUNE_CACHE_KWARGS = _autotune_cache_kwargs()
 
 
 def _next_pow2_ge16(n: int) -> int:
@@ -58,7 +77,7 @@ if HAS_TRITON:
         triton.Config({"BLOCK_M": 64, "BLOCK_K": 128, "SPLIT_M": 4}, num_warps=8, num_stages=3),
     ]
 
-    @triton.autotune(configs=_HOPPER_EPILOGUE_CONFIGS, key=["I", "R"], restore_value=["GU_ptr"])
+    @triton.autotune(configs=_HOPPER_EPILOGUE_CONFIGS, key=["I", "R"], restore_value=["GU_ptr"], **AUTOTUNE_CACHE_KWARGS)
     @triton.jit
     def _moe_fused_lora_b_swiglu_fwd_tc_kernel(
         GU_ptr,  # [M_total, 2*I] bf16 (in-place updated with gate_up + lora)
@@ -149,7 +168,7 @@ if HAS_TRITON:
             mid = silu_g * u_tot_raw
             tl.store(Mid_ptr + m_i64 * stride_mid_m + i_offs[None, :], mid, mask=gi_mask)
 
-    @triton.autotune(configs=_HOPPER_EPILOGUE_CONFIGS, key=["N", "R"], restore_value=["Y_ptr"])
+    @triton.autotune(configs=_HOPPER_EPILOGUE_CONFIGS, key=["N", "R"], restore_value=["Y_ptr"], **AUTOTUNE_CACHE_KWARGS)
     @triton.jit
     def _moe_fused_lora_add_inplace_kernel(
         Y_ptr,  # [M_total, N] bf16 (updated in-place)
@@ -219,7 +238,7 @@ if HAS_TRITON:
             y_new = (y_cur + scale * delta).to(Y_ptr.dtype.element_ty)
             tl.store(y_ptrs, y_new, mask=yn_mask)
 
-    @triton.autotune(configs=_HOPPER_SKINNY_CONFIGS, key=["K", "R"])
+    @triton.autotune(configs=_HOPPER_SKINNY_CONFIGS, key=["K", "R"], **AUTOTUNE_CACHE_KWARGS)
     @triton.jit
     def _moe_skinny_n_grouped_mm_kernel(
         X_ptr,
@@ -289,7 +308,7 @@ if HAS_TRITON:
                 mask=m_mask[:, None] & r_mask[None, :],
             )
 
-    @triton.autotune(configs=_HOPPER_SKINNY_CONFIGS, key=["I", "R"])
+    @triton.autotune(configs=_HOPPER_SKINNY_CONFIGS, key=["I", "R"], **AUTOTUNE_CACHE_KWARGS)
     @triton.jit
     def _moe_bwd_dgu_to_dhgu_kernel(
         DGU_ptr,  # [M_total, 2*I] bf16

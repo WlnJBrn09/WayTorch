@@ -18,7 +18,8 @@ It is built for pure **speedmaxxing without affecting the LoRA end state**:
 | **128-Expert MoE + All-Expert LoRA** (23 layers) | 128-iteration Python loop with boolean masks (`flat_topk_idx == i`), triggering **5,888 CPU-GPU syncs** and **~26,496 tiny GEMMs** per forward pass + 8,832 separate LoRA optimizer tensors. | Hopper CUTLASS WGMMA `torch._grouped_mm` for base weights + custom **Hopper-autotuned Triton Tensor-Core fused in-place LoRA epilogues** (`triton_moe_fused_lora_b_swiglu_fwd`, `triton_moe_fused_lora_add_inplace`, `triton_moe_bwd_dgu_to_dhgu`) & skinny-rank GEMM (`r <= 64`) + coarsened full-row permute/unpermute with fused `residual + shared_out` add + side-stream `shared_experts` overlap + fused Triton FP32 group-limited top-8 router backward. |
 | **LM Head & Cross-Entropy** (`vocab=157,184`) | Materializes full `[T, 157184]` FP32 `logits` + `dlogits` (**41.2 GB VRAM** at `T=32K`) and runs the 241M-param `lm_head` on every `-100` masked SFT prompt token. | **Zero-sync Fused Linear Cross-Entropy**: filters `-100` tokens *before* `lm_head` using CPU-precomputed `valid_label_indices` (exact zero gradient, 1.5x–3x speedup on 21% of model FLOPs), runs Hopper hardware `exp2`/`log2` online softmax + in-place `dlogits`, and auto-dispatches to Apple `cut-cross-entropy` (`cce`) when installed. Frees ~40 GB VRAM so 16K–24K+ packed batches fit with **zero gradient checkpointing** (`~4N` FLOPs/tok instead of `6N`). |
 | **Multi-Head Latent Attention (MLA)** (6 layers) | Stock line 693 **hardcodes `eager_attention_forward`**, materializing $O(S^2)$ FP32 attention matrices in VRAM, plus 7 copy/transpose/cat ops for interleaved RoPE. | **Hopper FlashAttention-3** (native asymmetric `headdim_qk=192, headdim_v=128`, with automatic padded FA3/FA2/SDPA fallback), fused `q_a/kv_a/g` input GEMM, and single-kernel Triton `fused_mla_rope_assemble` (zero `torch.cat`). |
-| **Kimi Delta Attention (KDA)** (18 layers) | 6 separate input projections (`q, k, v, f, g, b`), 3 separate `ShortConvolution` calls, non-contiguous slices forcing hidden `@input_guard` `.contiguous()` copies inside `fla`, and `output_final_state=True` during training. | Single fused 6-way GEMM + **autotuned in-place Triton batched LoRA `B` epilogue** + fused backward `d_h`, zero-copy strided-read / 3-way contiguous-split-write 6144-ch `ShortConv1d + SiLU`, fused `kda_unpack_fgb` kernel, and `output_final_state=use_cache`. |
+| **Kimi Delta Attention (KDA)** (18 layers) | 6 separate input projections (`q, k, v, f, g, b`), 3 separate `ShortConvolution` calls, non-contiguous slices forcing hidden `@input_guard` `.contiguous()` copies inside `fla`, and `output_final_state=True` during training. | Single fused 6-way GEMM + **autotuned in-place Triton batched LoRA `B` epilogue** + fused backward `d_h`, zero-copy strided-read / 3-way contiguous-split-write 6144-ch `ShortConv1d + SiLU`, fused `kda_unpack_fgb` kernel, `output_final_state=use_cache`, and `chunk_kda(disable_recompute=True)` so backward reuses the forward's intermediates instead of re-running the sequential chunk-state pass (`kda_disable_recompute`). |
+| **LoRA Dropout** (`lora_dropout > 0`) | PEFT runs `nn.Dropout` on the input of every adapted projection, materializing and saving one dropped copy of `x` per projection (6 for KDA's input projections), and backward needs separate masked copies and adds. | The keep-mask is drawn with Philox inside the forward LoRA `A` GEMM and saved as packed bits (1 bit per element), which `dA` and an in-place masked `dx` accumulate read back, so dropped inputs are never written or saved; MoE `dA` gathers routed tokens on the fly instead of re-permuting `x`. Seeds come from PyTorch's CPU RNG (no GPU sync). |
 | **Decoder Layers & Norms** | Separate residual-add + 5-op RMSNorm kernels + dummy `[B, S]` mask allocations on KDA layers. | 1-to-1 `WayTorchDecoderLayer` fusing `residual + attn_out` with `post_attention_layernorm` (`fused_add_rmsnorm`) and `residual + mlp_out` inside MoE unpermute, with zero assumptions on layer count or outer passes. |
 | **Multi-GPU Scaling** | Stock DDP averages per-rank mean losses, silently skewing token weights when packed SFT batches have uneven valid-token counts. | **`WayTorchLoRADDP`**: normalizes CE by the exact global valid token count across all ranks (`num_items_in_batch = global_valid_tokens`) and asynchronously SUM-reduces only the ~610 MB packed LoRA grads over NVLink (<0.8 ms on H100 SXM). |
 
@@ -147,6 +148,7 @@ WayTorch/
 │   │   ├── moe_grouped_lora.py    # Hopper CUTLASS grouped MoE + coarsened permute/unpermute + fused residual
 │   │   ├── triton_grouped_lora.py # Autotuned Hopper Tensor-Core MoE LoRA epilogues & skinny-rank GEMM
 │   │   ├── lora_linear.py         # FastLoRALinear & FusedMultiLoRALinear (autotuned Triton B & bwd dh)
+│   │   ├── lora_dropout.py        # LoRA A-side GEMMs with in-kernel Philox dropout (dense & expert-grouped)
 │   │   ├── fused_ce.py            # Zero-sync exp2 Triton chunked linear CE + optional Apple CCE
 │   │   ├── router.py              # Fused Triton FP32 group-limited top-8 router backward
 │   │   ├── rmsnorm.py             # Fused Triton RMSNorm & Add-RMSNorm (exact BF16 cast semantics)
@@ -170,6 +172,21 @@ WayTorch/
 ├── pyproject.toml
 └── LICENSE                        # MIT License
 ```
+
+---
+
+## Repeated Runs and Multi-Pass LoRA
+
+- **Autotune results persist.** Every WayTorch autotuned kernel passes `cache_results=True` (Triton >= 3.3), so
+  benchmark winners are stored in the Triton cache (`TRITON_CACHE_DIR`, default `~/.triton/cache`) next to
+  the compiled kernels. Later processes skip both compilation and autotuning; keep that directory on
+  persistent storage between runs. Set `WAYTORCH_CACHE_AUTOTUNE=0` to re-benchmark every process.
+- **KDA activation memory.** `kda_disable_recompute=True` (default) keeps roughly 36 KB/token per KDA layer
+  of `chunk_kda` intermediates. If activations no longer fit, set it to `False` (or pass `--kda-recompute`
+  to the benchmark) before lowering the token budget.
+- **Packing.** Steps are short at a few thousand tokens, so kernel launches rather than FLOPs bound the
+  step. Filling each step closer to the token budget raises tok/s more than any single kernel change,
+  if your training recipe allows different batch composition.
 
 ---
 
