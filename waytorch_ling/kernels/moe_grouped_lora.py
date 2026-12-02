@@ -304,6 +304,12 @@ def _get_grouped_mm_op():
     return None
 
 
+# Before the CUTLASS upgrade in PyTorch 2.9 (pytorch/pytorch#157903), the sm90 2D x 2D grouped GEMM can hang
+# when a group has K == 0, i.e. an expert that received no tokens (pytorch/pytorch#152668). Expert counts live
+# on the GPU, so empty experts cannot be detected without a sync; older PyTorch uses the Triton kernel instead.
+_GROUPED_MM_2D2D_HANDLES_EMPTY_GROUPS = torch.__version__ >= (2, 9)
+
+
 def _next_power_of_2(n: int) -> int:
     p = 1
     while p < n:
@@ -382,6 +388,7 @@ def _grouped_mm_2d2d_dw(
     M_out = mat_a.shape[1]
     N_out = mat_b.shape[1]
 
+    use_grouped_mm = use_grouped_mm and _GROUPED_MM_2D2D_HANDLES_EMPTY_GROUPS
     grouped_mm_op = _get_grouped_mm_op() if use_grouped_mm else None
     if grouped_mm_op is not None and mat_a.is_cuda and mat_a.dtype == torch.bfloat16:
         a_in, pad_m = _ensure_tma_row_major(mat_a)

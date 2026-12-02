@@ -797,6 +797,36 @@ class TestWayTorchGPUParity(unittest.TestCase):
         for empty_e in (1, 3, 6, 7):
             self.assertEqual(out_dw[empty_e].abs().max().item(), 0.0)
 
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_2d2d_dw_avoids_native_grouped_mm_before_torch_2_9(self):
+        # Issues #5/#7/#8: torch 2.8's CUTLASS 2d x 2d grouped_mm hangs on empty experts (K == 0 groups).
+        from unittest.mock import patch as mock_patch
+
+        from waytorch_ling.kernels import moe_grouped_lora
+
+        def _native_grouped_mm_must_not_run(*args, **kwargs):
+            raise AssertionError("native 2d x 2d grouped_mm called on a PyTorch version that can hang on empty groups")
+
+        E, M, R, N = 8, 48, 16, 512
+        counts = torch.tensor([8, 0, 16, 0, 8, 16, 0, 0], device=DEVICE, dtype=torch.int64)
+        offs = torch.cumsum(counts, dim=0, dtype=torch.int32)
+        d_h = torch.randn(M, R, device=DEVICE, dtype=torch.bfloat16)
+        mid = torch.randn(M, N, device=DEVICE, dtype=torch.bfloat16)
+        ref = torch.zeros((E, R, N), device=DEVICE, dtype=torch.float32)
+        prev = 0
+        for e, end in enumerate(offs.tolist()):
+            ref[e] = d_h[prev:end].float().t() @ mid[prev:end].float()
+            prev = end
+
+        with (
+            mock_patch.object(moe_grouped_lora, "_GROUPED_MM_2D2D_HANDLES_EMPTY_GROUPS", False),
+            mock_patch.object(moe_grouped_lora, "_get_grouped_mm_op", lambda: _native_grouped_mm_must_not_run),
+        ):
+            out = _grouped_mm_2d2d_dw(d_h, mid, offs, counts, use_grouped_mm=True)
+
+        torch.testing.assert_close(out.float(), ref, atol=2e-2, rtol=2e-2)
+        self.assertEqual(out[[1, 3, 6, 7]].abs().max().item(), 0.0)
+
 
 class TestSyncDebug(unittest.TestCase):
     """Hang locator used to localize GPU stalls such as issue #5."""
