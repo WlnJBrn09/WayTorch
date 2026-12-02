@@ -49,6 +49,8 @@ _pending_since = 0.0
 _pending_reported_at = 0.0
 _last_done_label: Optional[str] = None
 _watchdog: Optional[threading.Thread] = None
+# Wakes a sleeping watchdog when settings change, so re-enabling with a shorter timeout applies immediately.
+_wake = threading.Event()
 
 # Indirection so tests can exercise the watchdog without a GPU.
 _device_available = torch.cuda.is_available
@@ -78,6 +80,7 @@ def _format_all_stacks() -> str:
 def _watchdog_loop() -> None:
     global _pending_reported_at
     while True:
+        _wake.clear()
         with _lock:
             enabled = _enabled
             timeout = _timeout_s
@@ -107,7 +110,7 @@ def _watchdog_loop() -> None:
                 )
             else:
                 _write(f"[waytorch-debug] still stalled after {now - since:.1f}s at checkpoint '{label}'.")
-        time.sleep(max(0.05, min(5.0, timeout / 4.0)))
+        _wake.wait(max(0.05, min(5.0, timeout / 4.0)))
 
 
 def enable_sync_debug(
@@ -131,6 +134,7 @@ def enable_sync_debug(
         _stream = stream if stream is not None else sys.stderr
         _enabled = True
         need_thread = _watchdog is None or not _watchdog.is_alive()
+    _wake.set()
     if need_thread:
         _watchdog = threading.Thread(target=_watchdog_loop, name="waytorch-sync-watchdog", daemon=True)
         _watchdog.start()
@@ -142,6 +146,7 @@ def disable_sync_debug() -> None:
     with _lock:
         _enabled = False
         _pending_label = None
+    _wake.set()
 
 
 def sync_debug_enabled() -> bool:

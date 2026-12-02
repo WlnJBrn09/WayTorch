@@ -62,6 +62,11 @@ class WayTorchConfig:
     # Fuse 3x ShortConvolution (q_conv1d, k_conv1d, v_conv1d) in KDA into one 6144-ch kernel
     fuse_kda_short_conv: bool = True
 
+    # Keep fla chunk_kda forward intermediates (w, u, qg, kg, v_new, h) for backward instead of recomputing
+    # them, including the sequential chunk-state pass (fla-core `disable_recompute`). Costs roughly
+    # 36 KB/token per KDA layer; turn off if activation memory is the limit.
+    kda_disable_recompute: bool = True
+
     # Default LoRA scaling / dropout handling
     allow_tf32: bool = False  # Keep exact BF16/FP32 math without TF32 truncation
 

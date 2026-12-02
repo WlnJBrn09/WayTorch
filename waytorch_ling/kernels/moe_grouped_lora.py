@@ -16,6 +16,13 @@ from typing import Optional, Tuple
 import torch
 import torch.nn.functional as F
 
+from .lora_dropout import (
+    lora_dropout_a_dw,
+    lora_dropout_a_fwd,
+    lora_dropout_dx_add_,
+    sample_dropout_seed,
+    supports_fused_lora_dropout,
+)
 from .swiglu import fused_swiglu_bwd, fused_swiglu_fwd
 from .triton_grouped_lora import (
     triton_moe_bwd_dgu_to_dhgu,
@@ -215,25 +222,29 @@ if HAS_TRITON:
         X_ptr,
         Out_ptr,
         n_elements,
+        row_width,
         p,
         inv_keep,
         seed,
         BLOCK_SIZE: tl.constexpr,
     ):
-        """Stateless Philox dropout so forward and backward share bit-identical masks with zero saved memory."""
+        """Stateless Philox dropout (the unfused LoRA dropout path; masks are regenerated from the seed).
+
+        Element `(r, c)` of a row-major `[*, row_width]` tensor takes lane `c % 4` of the draw at counter
+        `r * ceil(row_width / 4) + c // 4`: the mapping the fused LoRA dropout kernels use.
+        """
         pid = tl.program_id(0).to(tl.int64)
         offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         mask = offs < n_elements
         x = tl.load(X_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-        rand_val = tl.rand(seed, offs.to(tl.uint32))
+        row = offs // row_width
+        col = offs % row_width
+        r0, r1, r2, r3 = tl.rand4x(seed, (row * ((row_width + 3) // 4) + col // 4).to(tl.uint32))
+        lane = col % 4
+        rand_val = tl.where(lane == 0, r0, tl.where(lane == 1, r1, tl.where(lane == 2, r2, r3)))
         keep = rand_val >= p
         out = tl.where(keep, x * inv_keep, 0.0).to(Out_ptr.dtype.element_ty)
         tl.store(Out_ptr + offs, out, mask=mask)
-
-
-def _sample_dropout_seed() -> int:
-    """Sample a 31-bit seed from PyTorch's CPU RNG (deterministic under torch.manual_seed, zero GPU sync)."""
-    return int(torch.randint(0, (1 << 31) - 1, (), dtype=torch.int64).item())
 
 
 def _seeded_dropout(
@@ -268,6 +279,7 @@ def _seeded_dropout(
                 x_c,
                 y,
                 n_elements,
+                x_c.shape[-1] if x_c.dim() > 0 else 1,
                 float(p),
                 float(inv_keep),
                 int(seed),
@@ -315,6 +327,25 @@ def _next_power_of_2(n: int) -> int:
     while p < n:
         p <<= 1
     return p
+
+
+_EXPERT_IDS = {}
+
+
+def moe_sort_by_expert(topk_idx: torch.Tensor, num_experts: int) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Return `(sorted_idx, offs)`: slots grouped by expert, and each expert's int32 cumulative end offset.
+
+    `torch.bincount` is not used because its CUDA kernel reads the input min/max back to the host
+    (two syncs per MoE layer). A stable sort keeps each expert's tokens in ascending token order.
+    """
+    key = (num_experts, topk_idx.device)
+    expert_ids = _EXPERT_IDS.get(key)
+    if expert_ids is None:
+        expert_ids = torch.arange(num_experts, device=topk_idx.device, dtype=torch.int32)
+        _EXPERT_IDS[key] = expert_ids
+    sorted_experts, sorted_idx = torch.sort(topk_idx.reshape(-1).to(torch.int32), stable=True)
+    offs = torch.searchsorted(sorted_experts, expert_ids, right=True, out_int32=True)
+    return sorted_idx, offs
 
 
 def _ensure_tma_row_major(t: torch.Tensor) -> Tuple[torch.Tensor, int]:
@@ -380,7 +411,6 @@ def _grouped_mm_2d2d_dw(
     mat_a: torch.Tensor,  # [M_total, M_out] -> computes [E, M_out, N_out] = mat_a^T @ mat_b per group
     mat_b: torch.Tensor,  # [M_total, N_out]
     offs: torch.Tensor,  # [E] int32
-    counts: torch.Tensor,  # [E] int32/int64 token counts per expert
     use_grouped_mm: bool = True,
 ) -> torch.Tensor:
     """2D^T x 2D grouped weight-gradient GEMM with zero-sync Triton fallback and empty-expert zero-masking."""
@@ -396,9 +426,8 @@ def _grouped_mm_2d2d_dw(
         out = grouped_mm_op(a_in.t(), b_in, offs=offs)
         if pad_m > 0 or pad_n > 0:
             out = out[:, :M_out, :N_out].contiguous()
-        empty_mask = (counts == 0).view(E, 1, 1)
-        out = torch.where(empty_mask, torch.zeros_like(out), out)
-        return out
+        empty = torch.diff(offs, prepend=offs.new_zeros(1)).eq(0).view(E, 1, 1)
+        return out.masked_fill_(empty, 0)
 
     if HAS_TRITON and mat_a.is_cuda:
         return triton_moe_grouped_mm_2d2d_dw(mat_a, mat_b, offs)
@@ -664,19 +693,18 @@ class _WayTorchGroupedMoELoRAFn(torch.autograd.Function):
         top_k = topk_idx.shape[1]
         E = W_gate_up.shape[0]
         I = W_down.shape[2]
+        fused_gu = False
+        fused_down = False
+        bits_gu = None
+        bits_down = None
 
         p_gate = float(dropout_gate) if training else 0.0
         p_up = float(dropout_up) if training else 0.0
         p_down = float(dropout_down) if training else 0.0
-        seed_gate = 0
-        seed_up = 0
+        seed_gu = 0
         seed_down = 0
 
-        # Zero-sync GPU sort & expert offset computation
-        flat_topk = topk_idx.reshape(-1)
-        sorted_idx = torch.argsort(flat_topk.to(torch.int32), stable=False).to(torch.int32)
-        counts = torch.bincount(flat_topk.to(torch.int64), minlength=E)
-        offs = torch.cumsum(counts, dim=0, dtype=torch.int32)
+        sorted_idx, offs = moe_sort_by_expert(topk_idx, E)
 
         # Permute tokens [T, H] -> [T * top_k, H] + build inv_idx [T, top_k]
         x_perm, inv_idx = moe_permute_gather(x, sorted_idx, top_k, compute_inv=True)
@@ -691,17 +719,16 @@ class _WayTorchGroupedMoELoRAFn(torch.autograd.Function):
         h_gu = None
         if A_gate_up is not None and B_gate is not None and B_up is not None:
             r_gu = B_gate.shape[2]
-            if p_gate > 0.0 or p_up > 0.0:
-                if p_gate > 0.0:
-                    seed_gate = _sample_dropout_seed()
-                    x_perm_gate = _seeded_dropout(x_perm, p_gate, seed_gate)
-                else:
-                    x_perm_gate = x_perm
-                if p_up > 0.0:
-                    seed_up = _sample_dropout_seed()
-                    x_perm_up = _seeded_dropout(x_perm, p_up, seed_up)
-                else:
-                    x_perm_up = x_perm
+            # Gate and up share one fused launch (gate masks from seed_gu, up from seed_gu + 1) when their
+            # dropout probabilities match, as with a single PEFT `lora_dropout`.
+            fused_gu = p_gate == p_up and use_triton_skinny and supports_fused_lora_dropout(x_perm, r_gu)
+            if p_gate > 0.0 and fused_gu:
+                seed_gu = sample_dropout_seed()
+                h_gu, bits_gu = lora_dropout_a_fwd(x_perm, A_gate_up, 2, r_gu, seed_gu, p_gate, offs=offs)
+            elif p_gate > 0.0 or p_up > 0.0:
+                seed_gu = sample_dropout_seed()
+                x_perm_gate = _seeded_dropout(x_perm, p_gate, seed_gu)
+                x_perm_up = _seeded_dropout(x_perm, p_up, seed_gu + 1)
                 h_g = _skinny_grouped_mm(
                     x_perm_gate, A_gate_up[:, :r_gu, :], offs, True, use_triton_skinny, use_grouped_mm
                 )
@@ -739,12 +766,14 @@ class _WayTorchGroupedMoELoRAFn(torch.autograd.Function):
         h_down = None
         if A_down is not None and B_down is not None:
             r_down = B_down.shape[2]
+            fused_down = use_triton_skinny and supports_fused_lora_dropout(mid, r_down)
             if p_down > 0.0:
-                seed_down = _sample_dropout_seed()
-                mid_for_lora = _seeded_dropout(mid, p_down, seed_down)
+                seed_down = sample_dropout_seed()
+            if p_down > 0.0 and fused_down:
+                h_down, bits_down = lora_dropout_a_fwd(mid, A_down, 1, r_down, seed_down, p_down, offs=offs)
             else:
-                mid_for_lora = mid
-            h_down = _skinny_grouped_mm(mid_for_lora, A_down, offs, True, use_triton_skinny, use_grouped_mm)
+                mid_for_lora = _seeded_dropout(mid, p_down, seed_down) if p_down > 0.0 else mid
+                h_down = _skinny_grouped_mm(mid_for_lora, A_down, offs, True, use_triton_skinny, use_grouped_mm)
             if use_fused_epilogue and HAS_TRITON and out_perm.is_cuda and out_perm.dtype == torch.bfloat16 and r_down <= 64:
                 triton_moe_fused_lora_add_inplace(
                     out_perm,
@@ -772,12 +801,13 @@ class _WayTorchGroupedMoELoRAFn(torch.autograd.Function):
             sorted_idx,
             inv_idx,
             offs,
-            counts,
             topk_weight,
             gu,
             h_gu,
             h_down,
             save_out_perm,
+            bits_gu,
+            bits_down,
             W_gate_up,
             W_down,
             A_gate_up,
@@ -795,9 +825,10 @@ class _WayTorchGroupedMoELoRAFn(torch.autograd.Function):
         ctx.p_gate = p_gate
         ctx.p_up = p_up
         ctx.p_down = p_down
-        ctx.seed_gate = seed_gate
-        ctx.seed_up = seed_up
+        ctx.seed_gu = seed_gu
         ctx.seed_down = seed_down
+        ctx.fused_gu = fused_gu
+        ctx.fused_down = fused_down
         ctx.use_grouped_mm = use_grouped_mm
         ctx.use_fused_epilogue = use_fused_epilogue
         ctx.use_triton_skinny = use_triton_skinny
@@ -812,12 +843,13 @@ class _WayTorchGroupedMoELoRAFn(torch.autograd.Function):
             sorted_idx,
             inv_idx,
             offs,
-            counts,
             topk_weight,
             gu,
             h_gu,
             h_down,
             saved_out_perm,
+            bits_gu,
+            bits_down,
             W_gate_up,
             W_down,
             A_gate_up,
@@ -877,7 +909,7 @@ class _WayTorchGroupedMoELoRAFn(torch.autograd.Function):
 
         if A_down is not None and B_down is not None:
             if ctx.needs_input_grad[11]:  # B_down
-                d_B_down = _grouped_mm_2d2d_dw(d_out_perm, h_down, offs, counts, use_gmm)
+                d_B_down = _grouped_mm_2d2d_dw(d_out_perm, h_down, offs, use_gmm)
                 if ctx.scale_down != 1.0:
                     d_B_down.mul_(ctx.scale_down)
                 debug_checkpoint(f"{dbg} B_down wgrad grouped_mm (2d x 2d)")
@@ -893,7 +925,9 @@ class _WayTorchGroupedMoELoRAFn(torch.autograd.Function):
                 d_h_down = _skinny_grouped_mm(
                     d_out_perm, B_down, offs, False, use_skinny, use_gmm, scale=ctx.scale_down
                 )
-                if ctx.p_down > 0.0:
+                if ctx.p_down > 0.0 and ctx.fused_down:
+                    lora_dropout_dx_add_(d_mid, d_h_down, A_down, 1, A_down.shape[1], ctx.p_down, bits_down, offs=offs)
+                elif ctx.p_down > 0.0:
                     d_mid_lora = _grouped_mm_2d3d(d_h_down, A_down, offs, use_gmm)
                     _seeded_dropout(d_mid_lora, ctx.p_down, ctx.seed_down, out=d_mid_lora)
                     d_mid.add_(d_mid_lora)
@@ -914,15 +948,15 @@ class _WayTorchGroupedMoELoRAFn(torch.autograd.Function):
         debug_checkpoint(f"{dbg} SwiGLU bwd")
 
         if ctx.needs_input_grad[6]:  # W_down (usually frozen)
-            d_W_down = _grouped_mm_2d2d_dw(d_out_perm, mid_recomputed, offs, counts, use_gmm)
+            d_W_down = _grouped_mm_2d2d_dw(d_out_perm, mid_recomputed, offs, use_gmm)
 
         if A_down is not None and ctx.needs_input_grad[10] and d_h_down is not None:
-            mid_for_lora = (
-                _seeded_dropout(mid_recomputed, ctx.p_down, ctx.seed_down)
-                if ctx.p_down > 0.0
-                else mid_recomputed
-            )
-            d_A_down = _grouped_mm_2d2d_dw(d_h_down, mid_for_lora, offs, counts, use_gmm)
+            if ctx.fused_down:
+                r_down = A_down.shape[1]
+                d_A_down = lora_dropout_a_dw(d_h_down, mid_recomputed, 1, r_down, ctx.p_down, bits_down, offs=offs)
+            else:
+                mid_for_lora = _seeded_dropout(mid_recomputed, ctx.p_down, ctx.seed_down)
+                d_A_down = _grouped_mm_2d2d_dw(d_h_down, mid_for_lora, offs, use_gmm)
             debug_checkpoint(f"{dbg} W_down / A_down wgrad grouped_mm (2d x 2d)")
 
         # 4) Gate+Up proj backward (zero-copy strided slices dg/du/h_g/h_u + in-place Triton LoRA dx add!)
@@ -933,13 +967,13 @@ class _WayTorchGroupedMoELoRAFn(torch.autograd.Function):
         d_B_gate = None
         d_B_up = None
 
-        need_x_perm = ctx.needs_input_grad[5] or (A_gate_up is not None and ctx.needs_input_grad[7])
+        need_x_perm = ctx.needs_input_grad[5] or (A_gate_up is not None and ctx.needs_input_grad[7] and not ctx.fused_gu)
         x_perm = None
         if need_x_perm:
             x_perm, _ = moe_permute_gather(x, sorted_idx, ctx.top_k, compute_inv=False)
 
         if ctx.needs_input_grad[5]:  # W_gate_up (usually frozen)
-            d_W_gate_up = _grouped_mm_2d2d_dw(d_gu, x_perm, offs, counts, use_gmm)
+            d_W_gate_up = _grouped_mm_2d2d_dw(d_gu, x_perm, offs, use_gmm)
 
         if A_gate_up is not None and B_gate is not None and B_up is not None:
             r_gu = B_gate.shape[2]
@@ -949,12 +983,12 @@ class _WayTorchGroupedMoELoRAFn(torch.autograd.Function):
             h_u = h_gu[:, r_gu:]
 
             if ctx.needs_input_grad[8]:  # B_gate
-                d_B_gate = _grouped_mm_2d2d_dw(dg, h_g, offs, counts, use_gmm)
+                d_B_gate = _grouped_mm_2d2d_dw(dg, h_g, offs, use_gmm)
                 if ctx.scale_gate != 1.0:
                     d_B_gate.mul_(ctx.scale_gate)
 
             if ctx.needs_input_grad[9]:  # B_up
-                d_B_up = _grouped_mm_2d2d_dw(du, h_u, offs, counts, use_gmm)
+                d_B_up = _grouped_mm_2d2d_dw(du, h_u, offs, use_gmm)
                 if ctx.scale_up != 1.0:
                     d_B_up.mul_(ctx.scale_up)
             debug_checkpoint(f"{dbg} x_perm regather + B_gate / B_up wgrad grouped_mm (2d x 2d)")
@@ -970,43 +1004,37 @@ class _WayTorchGroupedMoELoRAFn(torch.autograd.Function):
                     d_h_gu = torch.cat([d_hg, d_hu], dim=-1)
                 debug_checkpoint(f"{dbg} d_h_gate_up (dg @ B_gate, du @ B_up)")
 
-                if ctx.p_gate > 0.0 or ctx.p_up > 0.0:
-                    d_hg_s = d_h_gu[:, :r_gu]
-                    d_hu_s = d_h_gu[:, r_gu:]
-                    if ctx.needs_input_grad[7]:
-                        x_perm_gate = (
-                            _seeded_dropout(x_perm, ctx.p_gate, ctx.seed_gate) if ctx.p_gate > 0.0 else x_perm
+                dropout_gu = ctx.p_gate > 0.0 or ctx.p_up > 0.0
+                if ctx.needs_input_grad[7]:
+                    if ctx.fused_gu:
+                        d_A_gate_up = lora_dropout_a_dw(
+                            d_h_gu, x, 2, r_gu, ctx.p_gate, bits_gu, offs=offs, gather_idx=sorted_idx, top_k=ctx.top_k
                         )
-                        x_perm_up = _seeded_dropout(x_perm, ctx.p_up, ctx.seed_up) if ctx.p_up > 0.0 else x_perm
-                        d_A_gate = _grouped_mm_2d2d_dw(d_hg_s, x_perm_gate, offs, counts, use_gmm)
-                        d_A_up = _grouped_mm_2d2d_dw(d_hu_s, x_perm_up, offs, counts, use_gmm)
+                    elif dropout_gu:
+                        x_perm_gate = _seeded_dropout(x_perm, ctx.p_gate, ctx.seed_gu)
+                        x_perm_up = _seeded_dropout(x_perm, ctx.p_up, ctx.seed_gu + 1)
+                        d_A_gate = _grouped_mm_2d2d_dw(d_h_gu[:, :r_gu], x_perm_gate, offs, use_gmm)
+                        d_A_up = _grouped_mm_2d2d_dw(d_h_gu[:, r_gu:], x_perm_up, offs, use_gmm)
                         d_A_gate_up = torch.cat([d_A_gate, d_A_up], dim=1)
-                        debug_checkpoint(f"{dbg} A_gate / A_up wgrad grouped_mm with dropout (2d x 2d)")
+                    else:
+                        d_A_gate_up = _grouped_mm_2d2d_dw(d_h_gu, x_perm, offs, use_gmm)
+                    debug_checkpoint(f"{dbg} A_gate_up wgrad (dropout={dropout_gu})")
 
-                    if ctx.needs_input_grad[0] and d_x_perm is not None:
-                        dx_g = _grouped_mm_2d3d(d_hg_s, A_gate_up[:, :r_gu, :], offs, use_gmm)
-                        if ctx.p_gate > 0.0:
-                            _seeded_dropout(dx_g, ctx.p_gate, ctx.seed_gate, out=dx_g)
-                        d_x_perm.add_(dx_g)
-
-                        dx_u = _grouped_mm_2d3d(d_hu_s, A_gate_up[:, r_gu:, :], offs, use_gmm)
-                        if ctx.p_up > 0.0:
-                            _seeded_dropout(dx_u, ctx.p_up, ctx.seed_up, out=dx_u)
-                        d_x_perm.add_(dx_u)
-                        debug_checkpoint(f"{dbg} gate/up LoRA dgrad grouped_mm with dropout (K=rank)")
-                else:
-                    if ctx.needs_input_grad[7]:
-                        d_A_gate_up = _grouped_mm_2d2d_dw(d_h_gu, x_perm, offs, counts, use_gmm)
-                        debug_checkpoint(f"{dbg} A_gate_up wgrad grouped_mm (2d x 2d)")
-
-                    if ctx.needs_input_grad[0] and d_x_perm is not None:
-                        if use_epi and HAS_TRITON and d_x_perm.is_cuda and d_x_perm.dtype == torch.bfloat16 and A_gate_up.shape[1] <= 64:
-                            triton_moe_fused_lora_add_inplace(
-                                d_x_perm, d_h_gu, A_gate_up, offs, scale=1.0, w_transposed=False
-                            )
-                        else:
-                            d_x_perm.add_(_grouped_mm_2d3d(d_h_gu, A_gate_up, offs, use_gmm))
-                        debug_checkpoint(f"{dbg} gate/up LoRA dgrad")
+                if ctx.needs_input_grad[0] and d_x_perm is not None:
+                    if dropout_gu and ctx.fused_gu:
+                        lora_dropout_dx_add_(d_x_perm, d_h_gu, A_gate_up, 2, r_gu, ctx.p_gate, bits_gu, offs=offs)
+                    elif dropout_gu:
+                        dx_g = _grouped_mm_2d3d(d_h_gu[:, :r_gu], A_gate_up[:, :r_gu, :], offs, use_gmm)
+                        d_x_perm.add_(_seeded_dropout(dx_g, ctx.p_gate, ctx.seed_gu, out=dx_g))
+                        dx_u = _grouped_mm_2d3d(d_h_gu[:, r_gu:], A_gate_up[:, r_gu:, :], offs, use_gmm)
+                        d_x_perm.add_(_seeded_dropout(dx_u, ctx.p_up, ctx.seed_gu + 1, out=dx_u))
+                    elif use_epi and HAS_TRITON and d_x_perm.is_cuda and d_x_perm.dtype == torch.bfloat16 and A_gate_up.shape[1] <= 64:
+                        triton_moe_fused_lora_add_inplace(
+                            d_x_perm, d_h_gu, A_gate_up, offs, scale=1.0, w_transposed=False
+                        )
+                    else:
+                        d_x_perm.add_(_grouped_mm_2d3d(d_h_gu, A_gate_up, offs, use_gmm))
+                    debug_checkpoint(f"{dbg} gate/up LoRA dgrad (dropout={dropout_gu})")
 
         # 5) Deterministic zero-atomic gather-sum back to [T, H]
         d_x = moe_permute_gather_bwd(d_x_perm, inv_idx) if d_x_perm is not None else None

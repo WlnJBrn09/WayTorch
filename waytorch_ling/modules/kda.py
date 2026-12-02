@@ -14,6 +14,7 @@ Key optimizations (100% mathematically equivalent):
 
 from __future__ import annotations
 
+import inspect
 from typing import Dict, Optional, Tuple
 
 import torch
@@ -29,8 +30,10 @@ try:
     from fla.ops.kda import chunk_kda, fused_recurrent_kda
 
     HAS_FLA = True
+    _CHUNK_KDA_HAS_DISABLE_RECOMPUTE = "disable_recompute" in inspect.signature(chunk_kda).parameters
 except ImportError:
     HAS_FLA = False
+    _CHUNK_KDA_HAS_DISABLE_RECOMPUTE = False
 
 
 class WayTorchKimiDeltaAttention(nn.Module):
@@ -156,19 +159,19 @@ class WayTorchKimiDeltaAttention(nn.Module):
         ps = self.projection_size
         qkv_size = pk + pk + ps
 
+        # One split instead of separate slices: backward then assembles d_fused with a single cat rather than
+        # a zero-filled full-width buffer per slice plus an add.
         if self.no_kda_lora:
-            qkv_raw = fused[..., :qkv_size]
+            qkv_raw, tail = fused.split([qkv_size, fused.shape[-1] - qkv_size], dim=-1)
             # Single fused Triton kernel unpacks strided [f, g_gate, b] -> contiguous f, g_gate & FP32 sigmoid(b)!
-            tail_2d = fused[..., qkv_size:].reshape(batch_size * q_len, 2 * ps + self.num_heads)
+            tail_2d = tail.reshape(batch_size * q_len, 2 * ps + self.num_heads)
             f_2d, g_gate_2d, beta_2d = fused_kda_unpack_fgb(tail_2d, ps, self.num_heads)
             f_raw = f_2d.view(batch_size, q_len, ps)
             g_gate_raw = g_gate_2d.view(batch_size, q_len, ps)
             beta = beta_2d.view(batch_size, q_len, self.num_heads)
         else:
-            qkv_raw = fused[..., :qkv_size]
-            f_a = fused[..., qkv_size : qkv_size + self.head_dim]
-            g_a = fused[..., qkv_size + self.head_dim : qkv_size + 2 * self.head_dim]
-            b_raw = fused[..., qkv_size + 2 * self.head_dim :]
+            b_size = fused.shape[-1] - qkv_size - 2 * self.head_dim
+            qkv_raw, f_a, g_a, b_raw = fused.split([qkv_size, self.head_dim, self.head_dim, b_size], dim=-1)
             f_raw = self.f_b_proj(f_a)
             g_gate_raw = self.g_b_proj(g_a)
             beta = b_raw.float().sigmoid()
@@ -246,6 +249,9 @@ class WayTorchKimiDeltaAttention(nn.Module):
             raise ImportError("fla-core is required for Kimi Delta Attention (`pip install -U fla-core`).")
 
         if mode == "chunk":
+            extra = {}
+            if self.wt_config.kda_disable_recompute and _CHUNK_KDA_HAS_DISABLE_RECOMPUTE:
+                extra["disable_recompute"] = True
             o, recurrent_state = chunk_kda(
                 q=q,
                 k=k,
@@ -261,6 +267,7 @@ class WayTorchKimiDeltaAttention(nn.Module):
                 safe_gate=self.safe_gate,
                 lower_bound=self.lower_bound,
                 cu_seqlens=cu_seqlens,
+                **extra,
             )
         else:
             o, recurrent_state = fused_recurrent_kda(
